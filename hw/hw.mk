@@ -58,11 +58,11 @@ endef
 
 $(foreach u,$(TB_UNITS),$(eval $(call tb_rule,$(u))))
 
-.PHONY: tb-build $(addprefix test-,$(TB_UNITS))
+.PHONY: tb-build test-hw $(addprefix test-,$(TB_UNITS))
 tb-build: $(TB_BINS)
 
 $(addprefix test-,$(TB_UNITS)): test-%: $(BUILD)/tb/%/Vdut
 	@$<
 
-test: tb-build
+test-hw: tb-build
 	@set -e; for u in $(TB_UNITS); do $(BUILD)/tb/$$u/Vdut; done
