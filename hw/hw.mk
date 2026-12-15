@@ -15,7 +15,7 @@ TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
 #   $(TB_DIR)/<unit>/tb_<unit>.cpp     C++ test
 #   TB_TOP_<unit>                      top-level module under test
 #   TB_SRCS_<unit>                     SystemVerilog sources
-TB_UNITS := alu regfile immgen branch
+TB_UNITS := alu regfile immgen branch decoder
 
 TB_TOP_alu      := ts_alu
 TB_SRCS_alu     := $(CORE_PKG) $(RTL_DIR)/core/ts_alu.sv
@@ -29,10 +29,15 @@ TB_SRCS_immgen  := $(CORE_PKG) $(RTL_DIR)/core/ts_immgen.sv
 TB_TOP_branch   := ts_branch
 TB_SRCS_branch  := $(CORE_PKG) $(RTL_DIR)/core/ts_branch.sv
 
+TB_TOP_decoder  := tb_decoder_top
+TB_SRCS_decoder := $(CORE_PKG) $(RTL_DIR)/core/ts_immgen.sv \
+                   $(RTL_DIR)/core/ts_decoder.sv \
+                   $(TB_DIR)/decoder/tb_decoder_top.sv
+
 TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
 
 # Every core module that can stand alone as a top is linted on its own.
-LINT_TOPS := ts_alu ts_regfile ts_immgen ts_branch
+LINT_TOPS := ts_alu ts_regfile ts_immgen ts_branch ts_decoder
 
 lint:
 	@set -e; for top in $(LINT_TOPS); do \
