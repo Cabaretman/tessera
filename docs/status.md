@@ -1,12 +1,13 @@
 # Status
 
-Last completed increment: D001
-Next increment: D002 (tsim: reference ISA simulator, RV32I)
+Last completed increment: D002
+Next increment: D003 (bare-metal test infrastructure)
 
 ## Current state
 
-Core datapath units exist and are verified in isolation. There is no
-pipeline, no simulator and no software yet.
+Core datapath units exist and are verified in isolation. tsim runs
+RV32I ELF executables built by GCC. There is no pipeline and no
+software in the tree yet.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -20,7 +21,28 @@ pipeline, no simulator and no software yet.
 Decoder coverage: RV32I, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. M and A
 encodings decode as illegal.
 
+tsim (sim/tsim): RV32I, flat ROM + DRAM, system controller EXIT
+register, ELF32 loader, --trace. Exceptions stop the run (exit status
+3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
+are no-ops.
+
+Note for D003: GCC's default linker script page-aligns the first
+segment below the link address, which the loader rejects. Link with a
+proper script (or -Wl,-N) so segments start at the requested address.
+
 ## Log
+
+### 2026-12-15 D002
+
+- tsim: bus with ROM, DRAM and system controller; RV32I hart with
+  retirement records in the shape of the planned RTL trace port; ELF32
+  loader with input validation; command-line driver with --trace and
+  an instruction limit.
+- Unit tests: about 260k checks covering the bus map, every RV32I
+  instruction against reference arithmetic, misaligned and access
+  faults, a looped program, and the loader's rejection paths. Builds
+  clean under GCC and Clang with -Wall -Wextra -Werror -pedantic.
+- Checked end to end with GCC-built rv32i programs at -O0 and -O2.
 
 ### 2026-12-15 D001
 

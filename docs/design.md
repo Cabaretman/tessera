@@ -38,7 +38,7 @@ none is required for the system to boot to a desktop.
     hw/rtl/soc/       SoC top level                    (planned)
     hw/tb/            Verilator testbenches, one directory per unit
     hw/tb/common/     shared C++ harness and ISA encoders
-    sim/tsim/         reference ISA simulator          (planned)
+    sim/tsim/         reference ISA simulator
     sim/tsys/         full-system Verilator harness    (planned)
     sw/tests/         bare-metal ISA and SoC tests     (planned)
     sw/boot/          boot ROM                         (planned)
@@ -196,7 +196,10 @@ M-mode faults.
   and a host-side disk image.
 - **Audio**: 16-bit stereo PCM at 22.05 kHz from a DRAM ring buffer.
 - **System control**: software reset, poweroff, and a test-exit
-  register that ends simulation with a status code.
+  register that ends simulation with a status code. Register 0x0 is
+  EXIT: a 32-bit write ends simulation and the written value becomes
+  the exit status. Other registers are added with the devices that
+  need them.
 
 ## 8. Simulation
 
