@@ -2,6 +2,7 @@
 #
 #   make lint     Verilator lint of all RTL, warnings are errors
 #   make test     build and run all unit testbenches and simulator tests
+#   make tsim     build the reference simulator
 #   make clean    remove the build directory
 #
 # TB_SEED=<n> overrides the default testbench seed.
