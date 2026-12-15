@@ -15,12 +15,15 @@ TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
 #   $(TB_DIR)/<unit>/tb_<unit>.cpp     C++ test
 #   TB_TOP_<unit>                      top-level module under test
 #   TB_SRCS_<unit>                     SystemVerilog sources
-TB_UNITS :=
+TB_UNITS := alu
+
+TB_TOP_alu      := ts_alu
+TB_SRCS_alu     := $(CORE_PKG) $(RTL_DIR)/core/ts_alu.sv
 
 TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
 
 # Every core module that can stand alone as a top is linted on its own.
-LINT_TOPS :=
+LINT_TOPS := ts_alu
 
 lint:
 	@set -e; for top in $(LINT_TOPS); do \
