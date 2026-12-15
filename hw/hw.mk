@@ -1,0 +1,51 @@
+# Hardware build rules: RTL lint and Verilator unit testbenches.
+
+RTL_DIR := hw/rtl
+TB_DIR  := hw/tb
+
+CORE_PKG  := $(RTL_DIR)/core/ts_pkg.sv
+CORE_SRCS := $(CORE_PKG) $(filter-out $(CORE_PKG),$(sort $(wildcard $(RTL_DIR)/core/*.sv)))
+
+VLT_WARN  := -Wall
+VLT_FLAGS := $(VLT_WARN) --x-assign unique --x-initial unique
+
+TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
+
+# Unit testbenches. Each entry <unit> has:
+#   $(TB_DIR)/<unit>/tb_<unit>.cpp     C++ test
+#   TB_TOP_<unit>                      top-level module under test
+#   TB_SRCS_<unit>                     SystemVerilog sources
+TB_UNITS :=
+
+TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
+
+# Every core module that can stand alone as a top is linted on its own.
+LINT_TOPS :=
+
+lint:
+	@set -e; for top in $(LINT_TOPS); do \
+	  echo "LINT  $$top"; \
+	  $(VERILATOR) --lint-only $(VLT_WARN) --top-module $$top $(CORE_SRCS); \
+	done
+
+define tb_rule
+$(BUILD)/tb/$(1)/Vdut: $$(TB_SRCS_$(1)) $(TB_DIR)/$(1)/tb_$(1).cpp $(wildcard $(TB_DIR)/common/*.h)
+	@mkdir -p $(BUILD)/tb
+	@echo "VLT   $(1)"
+	@$(VERILATOR) --cc --exe --build -j $(JOBS) $(VLT_FLAGS) \
+	  --top-module $$(TB_TOP_$(1)) --prefix Vdut -Mdir $(BUILD)/tb/$(1) -o Vdut \
+	  -CFLAGS "$(TB_CFLAGS)" \
+	  $$(TB_SRCS_$(1)) $(abspath $(TB_DIR)/$(1)/tb_$(1).cpp) > $(BUILD)/tb/$(1).log 2>&1 \
+	  || { cat $(BUILD)/tb/$(1).log; exit 1; }
+endef
+
+$(foreach u,$(TB_UNITS),$(eval $(call tb_rule,$(u))))
+
+.PHONY: tb-build $(addprefix test-,$(TB_UNITS))
+tb-build: $(TB_BINS)
+
+$(addprefix test-,$(TB_UNITS)): test-%: $(BUILD)/tb/%/Vdut
+	@$<
+
+test: tb-build
+	@set -e; for u in $(TB_UNITS); do $(BUILD)/tb/$$u/Vdut; done
