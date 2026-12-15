@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hw:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q verilator
+          verilator --version
+
+      - name: Lint
+        run: make lint
+
+      - name: Unit tests (fixed seed)
+        run: make -j"$(nproc)" test
+
+      - name: Unit tests (run seed)
+        env:
+          TB_SEED: ${{ github.run_id }}
+        run: make test
