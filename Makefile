@@ -3,9 +3,11 @@
 #   make lint     Verilator lint of all RTL, warnings are errors
 #   make test     build and run all unit testbenches and simulator tests
 #   make tsim     build the reference simulator
+#   make isa      build the bare-metal ISA tests (needs a RISC-V GCC)
 #   make clean    remove the build directory
 #
 # TB_SEED=<n> overrides the default testbench seed.
+# RISCV_PREFIX selects the cross toolchain (default riscv64-unknown-elf-).
 
 BUILD     ?= build
 VERILATOR ?= verilator
@@ -16,8 +18,9 @@ all: lint test
 
 include hw/hw.mk
 include sim/sim.mk
+include sw/tests/tests.mk
 
-test: test-hw test-tsim
+test: test-hw test-tsim test-isa
 
 clean:
 	rm -rf -- ./build
