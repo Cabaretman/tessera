@@ -18,8 +18,9 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q verilator
+          sudo apt-get install -y -q verilator gcc-riscv64-unknown-elf
           verilator --version
+          riscv64-unknown-elf-gcc --version | head -1
 
       - name: Lint
         run: make lint
