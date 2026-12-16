@@ -9,17 +9,21 @@ yet.
 What exists today is the start of the core: decoder, ALU, register file,
 immediate generator and branch unit, each with a randomised testbench
 against a C++ model, plus tsim, a plain C simulator for RV32I that the
-pipeline will be checked against once it exists. Next up is a set of
-bare-metal tests for it.
+pipeline will be checked against once it exists. There is one small
+assembly test program per RV32I instruction, and they all pass on tsim.
+Next is wiring the units into the pipeline.
 
 Building
 --------
 
-You need Verilator (CI uses 5.020) and a C++17 compiler.
+You need Verilator (CI uses 5.020), a C++17 compiler, and a RISC-V
+cross GCC for the test programs (riscv64-unknown-elf-gcc; Debian and
+Ubuntu package it as gcc-riscv64-unknown-elf). Set RISCV_PREFIX if
+yours has another name.
 
     make lint
     make test
-    make test-decoder    # or alu, regfile, immgen, branch, tsim
+    make test-decoder    # or alu, regfile, immgen, branch, tsim, isa
 
 tsim takes a statically linked rv32i ELF:
 
@@ -36,6 +40,7 @@ Layout
     hw/rtl/core   the CPU
     hw/tb         testbenches
     sim/tsim      reference simulator
+    sw/tests      bare-metal test programs
     docs          design notes, roadmap, status
 
 docs/design.md is the plan for the whole system (RV32IMA, M/S/U modes,

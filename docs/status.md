@@ -1,13 +1,13 @@
 # Status
 
-Last completed increment: D002
-Next increment: D003 (bare-metal test infrastructure)
+Last completed increment: D003
+Next increment: D004 (pipeline skeleton)
 
 ## Current state
 
 Core datapath units exist and are verified in isolation. tsim runs
-RV32I ELF executables built by GCC. There is no pipeline and no
-software in the tree yet.
+RV32I ELF executables built by GCC, and every RV32I instruction has a
+directed test program that passes on it. There is no pipeline yet.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -26,11 +26,29 @@ register, ELF32 loader, --trace. Exceptions stop the run (exit status
 3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
 are no-ops.
 
-Note for D003: GCC's default linker script page-aligns the first
-segment below the link address, which the loader rejects. Link with a
-proper script (or -Wl,-N) so segments start at the requested address.
+ISA tests (sw/tests): crt0, a linker script for DRAM at 0x8000_0000 and
+a macro header. One program per instruction under sw/tests/rv32i, 38 in
+all, about 900 numbered cases. A failing case reports its number through
+EXIT. `make test-isa` runs them on tsim; the RTL core will run the same
+ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
+only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-16 D003
+
+- sw/tests: start-up code that clears every register (the RTL register
+  file has no reset), linker script, and test macros modelled on the
+  usual riscv-tests layout.
+- Directed tests for all RV32I instructions plus FENCE and FENCE.I,
+  including x0 destinations, rd == rs, bypass distances, sign and zero
+  extension, partial stores and self-modifying code after FENCE.I.
+  Expected values were generated from a separate reference model.
+- `make test-isa`, part of `make test`; CI installs
+  gcc-riscv64-unknown-elf.
+- Checked against injected tsim faults: signed and unsigned compare,
+  shift amount masking, SRA/SRAI, JALR bit 0, BGEU, load sign
+  extension. All caught.
 
 ### 2026-12-15 D002
 
