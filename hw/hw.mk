@@ -37,7 +37,7 @@ TB_SRCS_decoder := $(CORE_PKG) $(RTL_DIR)/core/ts_immgen.sv \
 TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
 
 # Every core module that can stand alone as a top is linted on its own.
-LINT_TOPS := ts_alu ts_regfile ts_immgen ts_branch ts_decoder
+LINT_TOPS := ts_alu ts_regfile ts_immgen ts_branch ts_decoder ts_core
 
 lint:
 	@set -e; for top in $(LINT_TOPS); do \
