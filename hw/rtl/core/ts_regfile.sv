@@ -23,7 +23,8 @@ module ts_regfile #(
   input  logic [31:0] wdata_i
 );
 
-  logic [31:0] regs [32];
+  // Readable from testbenches without a debug port.
+  logic [31:0] regs [32] /* verilator public_flat_rd */;
   logic        wr_en;
 
   assign wr_en = we_i && (waddr_i != 5'd0);
