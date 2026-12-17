@@ -18,7 +18,7 @@ TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
 # and optionally:
 #   TB_CFLAGS_<unit>                   extra C++ flags
 #   TB_LIBS_<unit>                     extra objects to link
-TB_UNITS := alu regfile immgen branch decoder
+TB_UNITS := alu regfile immgen branch decoder core
 
 TB_TOP_alu      := ts_alu
 TB_SRCS_alu     := $(CORE_PKG) $(RTL_DIR)/core/ts_alu.sv
@@ -36,6 +36,12 @@ TB_TOP_decoder  := tb_decoder_top
 TB_SRCS_decoder := $(CORE_PKG) $(RTL_DIR)/core/ts_immgen.sv \
                    $(RTL_DIR)/core/ts_decoder.sv \
                    $(TB_DIR)/decoder/tb_decoder_top.sv
+
+# The core testbench links tsim's hart and bus as its reference model.
+TB_TOP_core     := ts_core
+TB_SRCS_core    := $(CORE_SRCS)
+TB_CFLAGS_core  := -I$(abspath $(TSIM_DIR))
+TB_LIBS_core    := $(TSIM_OBJS)
 
 TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
 
