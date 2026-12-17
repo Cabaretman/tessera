@@ -79,6 +79,9 @@ Five stages, single issue, in order:
     MEM  D-cache access, AMO execution, store buffer
     WB   register writeback, retirement, trap entry
 
+- Both memory ports read synchronously: an address issued in IF or MEM
+  returns data in ID or WB. A cache hit has the same timing, so the
+  stages do not change when the caches go in.
 - The register file bypasses same-cycle writes to reads, so WB-to-ID
   needs no forwarding mux.
 - EX takes forwarded operands from MEM and WB.

@@ -1,13 +1,19 @@
 # Status
 
-Last completed increment: D003
-Next increment: D004 (pipeline skeleton)
+Last completed increment: D004
+Next increment: D005 (hazards and control flow)
 
 ## Current state
 
-Core datapath units exist and are verified in isolation. tsim runs
-RV32I ELF executables built by GCC, and every RV32I instruction has a
-directed test program that passes on it. There is no pipeline yet.
+ts_core wires the datapath units into a five-stage pipeline with
+synchronous instruction and data ports. It has no hazard handling: a
+consumer must be at least three instructions after its producer, and
+the two instructions after a taken branch or jump still execute. CSR
+and system instructions are no-ops, and there are no traps.
+
+tsim runs RV32I ELF executables built by GCC, and every RV32I
+instruction has a directed test program that passes on it. The ISA
+tests do not run on the core yet; they need D005.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -17,6 +23,7 @@ directed test program that passes on it. There is no pipeline yet.
 | immediates   | hw/rtl/core/ts_immgen.sv     | hw/tb/immgen         |
 | branch       | hw/rtl/core/ts_branch.sv     | hw/tb/branch         |
 | decoder      | hw/rtl/core/ts_decoder.sv    | hw/tb/decoder        |
+| core         | hw/rtl/core/ts_core.sv       | hw/tb/core           |
 
 Decoder coverage: RV32I, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. M and A
 encodings decode as illegal.
@@ -34,6 +41,24 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-17 D004
+
+- ts_core: IF/ID/EX/MEM/WB with the full control word carried to WB.
+  Fetch and load data arrive one cycle after the request, as from an
+  SRAM or a cache hit. Redirect from EX for taken branches, JAL and
+  JALR, without flush. Byte enables and lane shifting for stores, lane
+  selection and extension for loads in WB.
+- Core testbench (hw/tb/core): a synchronous memory model and EXIT
+  detection. Two directed programs with hand-checked results (ALU
+  operations, a 30-iteration Fibonacci loop on a backward branch, every
+  load width), then 200 random programs of 300 instructions each,
+  NOP-padded, with loads, stores, forward branches, JAL and JALR. Each
+  runs on the core and on tsim's hart, linked into the testbench, and
+  all registers and the data region must match.
+- Checked against injected faults: JALR bit 0, LH extension, SH byte
+  enables, store lane shift, AUIPC base, branch sense, and the register
+  file write bypass. All caught.
 
 ### 2026-12-16 D003
 

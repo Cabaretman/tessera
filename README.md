@@ -6,12 +6,14 @@ boots its own kernel to a desktop, with programs built by my own
 assembler and C compiler. Everything runs in Verilator for now; no FPGA
 yet.
 
-What exists today is the start of the core: decoder, ALU, register file,
-immediate generator and branch unit, each with a randomised testbench
-against a C++ model, plus tsim, a plain C simulator for RV32I that the
-pipeline will be checked against once it exists. There is one small
-assembly test program per RV32I instruction, and they all pass on tsim.
-Next is wiring the units into the pipeline.
+What exists today is the start of the core: a five-stage pipeline built
+from a decoder, ALU, register file, immediate generator and branch unit,
+each with a randomised testbench against a C++ model. The pipeline has
+no hazard handling yet, so code for it has to be padded with NOPs; its
+testbench runs random NOP-padded programs and compares the results with
+tsim, a plain C simulator for RV32I. There is also one small assembly
+test program per RV32I instruction, which pass on tsim and will run on
+the pipeline once it handles hazards.
 
 Building
 --------
@@ -23,7 +25,7 @@ yours has another name.
 
     make lint
     make test
-    make test-decoder    # or alu, regfile, immgen, branch, tsim, isa
+    make test-core       # or alu, regfile, immgen, branch, decoder, tsim, isa
 
 tsim takes a statically linked rv32i ELF:
 
