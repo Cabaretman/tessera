@@ -15,6 +15,9 @@ TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
 #   $(TB_DIR)/<unit>/tb_<unit>.cpp     C++ test
 #   TB_TOP_<unit>                      top-level module under test
 #   TB_SRCS_<unit>                     SystemVerilog sources
+# and optionally:
+#   TB_CFLAGS_<unit>                   extra C++ flags
+#   TB_LIBS_<unit>                     extra objects to link
 TB_UNITS := alu regfile immgen branch decoder
 
 TB_TOP_alu      := ts_alu
@@ -46,13 +49,13 @@ lint:
 	done
 
 define tb_rule
-$(BUILD)/tb/$(1)/Vdut: $$(TB_SRCS_$(1)) $(TB_DIR)/$(1)/tb_$(1).cpp $(wildcard $(TB_DIR)/common/*.h)
+$(BUILD)/tb/$(1)/Vdut: $$(TB_SRCS_$(1)) $$(TB_LIBS_$(1)) $(TB_DIR)/$(1)/tb_$(1).cpp $(wildcard $(TB_DIR)/common/*.h)
 	@mkdir -p $(BUILD)/tb
 	@echo "VLT   $(1)"
 	@$(VERILATOR) --cc --exe --build -j $(JOBS) $(VLT_FLAGS) \
 	  --top-module $$(TB_TOP_$(1)) --prefix Vdut -Mdir $(BUILD)/tb/$(1) -o Vdut \
-	  -CFLAGS "$(TB_CFLAGS)" \
-	  $$(TB_SRCS_$(1)) $(abspath $(TB_DIR)/$(1)/tb_$(1).cpp) > $(BUILD)/tb/$(1).log 2>&1 \
+	  -CFLAGS "$(TB_CFLAGS) $$(TB_CFLAGS_$(1))" \
+	  $$(TB_SRCS_$(1)) $(abspath $(TB_DIR)/$(1)/tb_$(1).cpp) $$(abspath $$(TB_LIBS_$(1))) > $(BUILD)/tb/$(1).log 2>&1 \
 	  || { cat $(BUILD)/tb/$(1).log; exit 1; }
 endef
 

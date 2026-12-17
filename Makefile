@@ -16,8 +16,8 @@ JOBS      ?= $(shell nproc 2>/dev/null || echo 4)
 .PHONY: all lint test clean
 all: lint test
 
-include hw/hw.mk
 include sim/sim.mk
+include hw/hw.mk
 include sw/tests/tests.mk
 
 test: test-hw test-tsim test-isa
