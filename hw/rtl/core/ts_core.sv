@@ -1,8 +1,9 @@
 // ts_core: five-stage in-order RV32I pipeline.
 //
 //   IF   PC register drives the instruction port
-//   ID   instruction arrives from the port; decode, register read
-//   EX   ALU, branch compare, redirect
+//   ID   instruction arrives from the port; decode, register read,
+//        load-use detection, JAL redirect
+//   EX   operand forwarding, ALU, branch compare, JALR/branch redirect
 //   MEM  data port request
 //   WB   load data arrives; alignment, extension, register write
 //
@@ -12,17 +13,24 @@
 // consume memory data (ID for fetch, WB for loads) do not change when
 // caches replace the SRAMs.
 //
-// This version has no hazard handling. There is no forwarding apart
-// from the register file write bypass, no stall, and no flush:
+// Hazards:
 //
-//  - a consumer must issue at least three instructions after its
-//    producer (two independent instructions in between);
-//  - a taken branch or jump redirects fetch from EX, and the two
-//    instructions after it still execute.
+//  - EX takes rs1/rs2 from MEM or WB when an older instruction there
+//    writes them; WB to ID goes through the register file bypass.
+//  - Load data is only available in WB, so an instruction in ID that
+//    reads the destination of a load in EX stalls for one cycle. The
+//    instruction word is held in a skid register while ID stalls,
+//    because the port has already moved on to the next address.
+//  - JAL redirects from ID (one bubble). Taken branches, JALR and
+//    FENCE.I redirect from EX and kill the instructions in IF and ID
+//    (two bubbles). Fetch is static not-taken.
 //
-// Code for this version must be scheduled with NOPs accordingly. CSR
-// and system instructions decode but do nothing, illegal instructions
-// are ignored, and there are no traps.
+// FENCE.I refetches the next instruction after every older store has
+// reached the data port, which is sufficient while instruction and
+// data memory are the same array with no cache in between.
+//
+// CSR and system instructions decode but do nothing, illegal
+// instructions are ignored, and there are no traps.
 
 module ts_core
   import ts_pkg::*;
@@ -46,35 +54,56 @@ module ts_core
   input  logic [31:0] dmem_rdata_i
 );
 
+  // Pipeline control, driven further down.
+  logic        stall;        // load-use: hold IF and ID, bubble into EX
+  logic        id_redirect;  // JAL in ID
+  logic [31:0] id_target;
+  logic        ex_redirect;  // taken branch, JALR or FENCE.I in EX
+  logic [31:0] ex_target;
+
   // ---------------------------------------------------------------------
   // IF
   // ---------------------------------------------------------------------
   logic [31:0] pc_q;
-  logic        redirect;
-  logic [31:0] redirect_pc;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) pc_q <= BOOT_ADDR;
-    else         pc_q <= redirect ? redirect_pc : pc_q + 32'd4;
+    if (!rst_ni)          pc_q <= BOOT_ADDR;
+    else if (ex_redirect) pc_q <= ex_target;
+    else if (id_redirect) pc_q <= id_target;
+    else if (!stall)      pc_q <= pc_q + 32'd4;
   end
 
   assign imem_req_o  = 1'b1;
   assign imem_addr_o = pc_q;
 
   // IF/ID. The instruction itself is not registered here; it is the
-  // port's read data in the following cycle.
+  // port's read data in the following cycle, or the skid register after
+  // a stall. After a redirect the word arriving next is from the wrong
+  // path, so ID is marked empty.
   logic        id_valid_q;
   logic [31:0] id_pc_q;
+  logic        id_hold_q;
+  logic [31:0] id_hold_inst_q;
+  logic [31:0] id_inst;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      id_valid_q <= 1'b0;
-      id_pc_q    <= '0;
+      id_valid_q     <= 1'b0;
+      id_pc_q        <= '0;
+      id_hold_q      <= 1'b0;
+      id_hold_inst_q <= '0;
     end else begin
-      id_valid_q <= 1'b1;
-      id_pc_q    <= pc_q;
+      id_hold_q <= stall;
+      if (stall) begin
+        id_hold_inst_q <= id_inst;
+      end else begin
+        id_valid_q <= !(ex_redirect || id_redirect);
+        id_pc_q    <= pc_q;
+      end
     end
   end
+
+  assign id_inst = id_hold_q ? id_hold_inst_q : imem_rdata_i;
 
   // ---------------------------------------------------------------------
   // ID
@@ -88,7 +117,7 @@ module ts_core
   logic [31:0] wb_val;
 
   ts_decoder u_decoder (
-    .inst_i (imem_rdata_i),
+    .inst_i (id_inst),
     .ctrl_o (id_ctrl)
   );
 
@@ -105,10 +134,24 @@ module ts_core
     .wdata_i   (wb_val)
   );
 
-  // ID/EX
   logic        ex_valid_q;
-  logic [31:0] ex_pc_q;
   ctrl_t       ex_ctrl_q;
+
+  // A load's data is not available for forwarding until WB. rd_we is
+  // never set for x0, so no x0 check is needed.
+  assign stall = id_valid_q && ex_valid_q &&
+                 ex_ctrl_q.mem_re && ex_ctrl_q.rd_we &&
+                 ((id_ctrl.rs1_re && (id_ctrl.rs1 == ex_ctrl_q.rd)) ||
+                  (id_ctrl.rs2_re && (id_ctrl.rs2 == ex_ctrl_q.rd)));
+
+  // JAL needs no register, so its target is known in ID. A redirect
+  // from EX in the same cycle is from an older instruction and wins in
+  // the PC mux; the JAL itself is then killed on its way into EX.
+  assign id_target   = id_pc_q + id_ctrl.imm;
+  assign id_redirect = id_valid_q && id_ctrl.jal;
+
+  // ID/EX
+  logic [31:0] ex_pc_q;
   logic [31:0] ex_rs1_q;
   logic [31:0] ex_rs2_q;
 
@@ -120,7 +163,7 @@ module ts_core
       ex_rs1_q   <= '0;
       ex_rs2_q   <= '0;
     end else begin
-      ex_valid_q <= id_valid_q;
+      ex_valid_q <= id_valid_q && !stall && !ex_redirect;
       ex_pc_q    <= id_pc_q;
       ex_ctrl_q  <= id_ctrl;
       ex_rs1_q   <= id_rs1_val;
@@ -131,6 +174,13 @@ module ts_core
   // ---------------------------------------------------------------------
   // EX
   // ---------------------------------------------------------------------
+  logic        mem_valid_q;
+  ctrl_t       mem_ctrl_q;
+  logic [31:0] mem_result_q;
+
+  logic        fwd_mem_ok;
+  logic [31:0] ex_rs1;
+  logic [31:0] ex_rs2;
   logic [31:0] ex_opa;
   logic [31:0] ex_opb;
   logic [31:0] ex_alu;
@@ -138,13 +188,35 @@ module ts_core
   logic [31:0] ex_pc4;
   logic [31:0] ex_result;
 
+  // MEM holds a final result unless it is a load. A load in MEM never
+  // has a dependent in EX because of the load-use stall, so the mem_re
+  // term only keeps a wrong value off the path if that ever changes.
+  // MEM is the younger producer, so it wins over WB.
+  assign fwd_mem_ok = mem_valid_q && mem_ctrl_q.rd_we && !mem_ctrl_q.mem_re;
+
+  always_comb begin
+    if (fwd_mem_ok && (mem_ctrl_q.rd == ex_ctrl_q.rs1))
+      ex_rs1 = mem_result_q;
+    else if (wb_we && (wb_rd == ex_ctrl_q.rs1))
+      ex_rs1 = wb_val;
+    else
+      ex_rs1 = ex_rs1_q;
+
+    if (fwd_mem_ok && (mem_ctrl_q.rd == ex_ctrl_q.rs2))
+      ex_rs2 = mem_result_q;
+    else if (wb_we && (wb_rd == ex_ctrl_q.rs2))
+      ex_rs2 = wb_val;
+    else
+      ex_rs2 = ex_rs2_q;
+  end
+
   always_comb begin
     unique case (ex_ctrl_q.opa_sel)
       OPA_PC:   ex_opa = ex_pc_q;
       OPA_ZERO: ex_opa = '0;
-      default:  ex_opa = ex_rs1_q;
+      default:  ex_opa = ex_rs1;
     endcase
-    ex_opb = (ex_ctrl_q.opb_sel == OPB_RS2) ? ex_rs2_q : ex_ctrl_q.imm;
+    ex_opb = (ex_ctrl_q.opb_sel == OPB_RS2) ? ex_rs2 : ex_ctrl_q.imm;
   end
 
   ts_alu u_alu (
@@ -156,24 +228,23 @@ module ts_core
 
   ts_branch u_branch (
     .op_i    (ex_ctrl_q.br_op),
-    .a_i     (ex_rs1_q),
-    .b_i     (ex_rs2_q),
+    .a_i     (ex_rs1),
+    .b_i     (ex_rs2),
     .taken_o (ex_br_taken)
   );
 
-  // For JAL, JALR and branches the ALU computes the target.
-  assign redirect    = ex_valid_q &&
-                       (ex_ctrl_q.jal || ex_ctrl_q.jalr ||
-                        (ex_ctrl_q.branch && ex_br_taken));
-  assign redirect_pc = {ex_alu[31:1], ex_alu[0] & ~ex_ctrl_q.jalr};
+  assign ex_pc4 = ex_pc_q + 32'd4;
 
-  assign ex_pc4    = ex_pc_q + 32'd4;
+  // The ALU computes branch and JALR targets.
+  assign ex_redirect = ex_valid_q &&
+                       (ex_ctrl_q.jalr || ex_ctrl_q.fence_i ||
+                        (ex_ctrl_q.branch && ex_br_taken));
+  assign ex_target   = ex_ctrl_q.fence_i ? ex_pc4 :
+                       {ex_alu[31:1], ex_alu[0] & ~ex_ctrl_q.jalr};
+
   assign ex_result = (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
 
   // EX/MEM
-  logic        mem_valid_q;
-  ctrl_t       mem_ctrl_q;
-  logic [31:0] mem_result_q;
   logic [31:0] mem_rs2_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -186,7 +257,7 @@ module ts_core
       mem_valid_q  <= ex_valid_q;
       mem_ctrl_q   <= ex_ctrl_q;
       mem_result_q <= ex_result;
-      mem_rs2_q    <= ex_rs2_q;
+      mem_rs2_q    <= ex_rs2;
     end
   end
 
