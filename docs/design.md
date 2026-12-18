@@ -86,6 +86,8 @@ Five stages, single issue, in order:
   needs no forwarding mux.
 - EX takes forwarded operands from MEM and WB.
 - A load followed by a dependent instruction stalls one cycle in ID.
+  The fetch port has already moved on by then, so ID keeps the stalled
+  instruction word in a skid register.
 - Branches and JALR resolve in EX. The initial predictor is static
   not-taken, giving a two-cycle penalty on taken branches and jumps. JAL
   is redirected in ID. A BHT/BTB predictor is a later milestone.

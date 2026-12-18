@@ -1,19 +1,22 @@
 # Status
 
-Last completed increment: D004
-Next increment: D005 (hazards and control flow)
+Last completed increment: D005
+Next increment: D006 (retirement trace and lockstep co-simulation)
 
 ## Current state
 
 ts_core wires the datapath units into a five-stage pipeline with
-synchronous instruction and data ports. It has no hazard handling: a
-consumer must be at least three instructions after its producer, and
-the two instructions after a taken branch or jump still execute. CSR
-and system instructions are no-ops, and there are no traps.
+synchronous instruction and data ports. EX forwards from MEM and WB, a
+load followed by a dependent instruction stalls one cycle, JAL
+redirects from ID with one bubble, and taken branches, JALR and FENCE.I
+redirect from EX with two. Code needs no scheduling. CSR and system
+instructions are no-ops, and there are no traps or misalignment checks.
 
 tsim runs RV32I ELF executables built by GCC, and every RV32I
 instruction has a directed test program that passes on it. The ISA
-tests do not run on the core yet; they need D005.
+tests do not run on the core yet; that is D006, which also adds a
+retirement port so the core can be checked against tsim instruction by
+instruction instead of only on final state.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -41,6 +44,30 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-18 D005
+
+- ts_core: MEM/WB to EX forwarding (MEM wins), one-cycle load-use
+  stall with a skid register for the held instruction word, JAL
+  redirect in ID, branch/JALR/FENCE.I redirect in EX with flush of IF
+  and ID. Store data and branch operands use the forwarded values.
+- Core testbench no longer pads code with NOPs. Added hazard tests:
+  producers ALU, LUI, load and JAL link against consumers rs1, rs2,
+  store data, branch operand and load address, at distances 1-4, each
+  with an expected value; and three back-to-back branches in all eight
+  taken/not-taken combinations. Random programs are now unscheduled,
+  draw most registers from x1-x6 so that dependencies are dense, and
+  include JALR straight after the AUIPC that sets its base. 300
+  programs of 300 instructions per run. Every directed program is also
+  compared with tsim.
+- tsim is seeded with the core's post-reset register values, so a
+  program that reads a register before writing it still compares.
+- Checked against injected faults: no MEM forwarding, no WB
+  forwarding, no load-use stall, no flush on EX redirect, no kill
+  after a JAL redirect, a dead skid register, unforwarded store data.
+  All caught. Two terms turned out redundant and were left as
+  documented (forwarding is blocked from a load in MEM) or removed
+  (the JAL redirect's own check for an EX redirect).
 
 ### 2026-12-17 D004
 
