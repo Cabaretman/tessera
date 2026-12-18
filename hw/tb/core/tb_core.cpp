@@ -6,19 +6,21 @@
 // 0x0001_0000, data in DRAM at 0x8000_0000, and a store to the syscon
 // EXIT register ends the run.
 //
-// This version of the core has no hazard handling, so every program
-// here is scheduled for it: each instruction is followed by two NOPs.
-// That covers both rules from ts_core.sv at once, the three-instruction
-// producer/consumer distance and the two instructions that still
-// execute after a taken branch or jump.
+// Tests:
 //
-// Two kinds of test:
-//
-//  - directed programs with hand-computed register results, including
-//    a backward-branch loop;
-//  - random straight-line and forward-branching programs, run on the
-//    core and on tsim's hart. Final registers and the data region must
+//  - directed programs with hand-computed register results: ALU
+//    operations, a loop on a backward branch, every load width;
+//  - hazard tests: each producer kind (ALU, LUI, load, JAL link)
+//    followed at distance 1 to 4 by each consumer kind (rs1, rs2, store
+//    data, branch operand, load address), and three back-to-back
+//    branches in every taken/not-taken combination;
+//  - random programs with no scheduling constraints, run on the core
+//    and on tsim's hart. Final registers and the data region must
 //    match.
+//
+// Every directed and hazard program is also run on tsim and compared
+// in full, so a test cannot pass on a wrong expectation that happens
+// to agree with the core.
 
 #include <algorithm>
 #include <cstdint>
@@ -66,17 +68,26 @@ uint32_t sw(uint32_t rs2, uint32_t rs1, int32_t imm) {
 uint32_t bne(uint32_t rs1, uint32_t rs2, int32_t off) {
   return enc_b(OPC_BRANCH, 1, rs1, rs2, static_cast<uint32_t>(off));
 }
+uint32_t beq(uint32_t rs1, uint32_t rs2, int32_t off) {
+  return enc_b(OPC_BRANCH, 0, rs1, rs2, static_cast<uint32_t>(off));
+}
+uint32_t lw(uint32_t rd, uint32_t rs1, int32_t imm) {
+  return enc_i(OPC_LOAD, rd, 2, rs1, static_cast<uint32_t>(imm));
+}
+uint32_t jal(uint32_t rd, int32_t off) {
+  return enc_j(OPC_JAL, rd, static_cast<uint32_t>(off));
+}
 
-// A program in slots of three words: the instruction and two NOPs.
 class Program {
 public:
-  // Byte offset of the next slot from the start of the program.
+  // Byte offset of the next instruction from the start of the program.
   uint32_t here() const { return static_cast<uint32_t>(words_.size()) * 4; }
 
-  void emit(uint32_t inst) {
-    words_.push_back(inst);
-    words_.push_back(kNop);
-    words_.push_back(kNop);
+  void emit(uint32_t inst) { words_.push_back(inst); }
+
+  void nops(int n) {
+    for (int i = 0; i < n; ++i)
+      emit(kNop);
   }
 
   // Load an arbitrary 32-bit constant: LUI with the rounded upper part,
@@ -89,13 +100,12 @@ public:
 
   void patch(uint32_t off, uint32_t inst) { words_.at(off / 4) = inst; }
 
-  // Write EXIT, then enough NOPs that nothing after it is fetched from
-  // past the end of the program before the run stops.
+  // Write EXIT, then a few NOPs so that the fetches running ahead of
+  // the store stay inside the program.
   void finish() {
     li(kRegExit, SYSCON_BASE);
     emit(sw(0, kRegExit, SYSCON_EXIT));
-    for (int i = 0; i < 8; ++i)
-      words_.push_back(kNop);
+    nops(8);
   }
 
   const std::vector<uint32_t> &words() const { return words_; }
@@ -111,6 +121,7 @@ private:
 struct Result {
   bool exited = false;
   uint64_t cycles = 0;
+  uint32_t init_regs[32] = {}; // register file after reset
   uint32_t regs[32] = {};
   std::vector<uint8_t> data;
 };
@@ -134,6 +145,13 @@ public:
     tick();
     dut_.rst_ni = 1;
     dut_.eval();
+
+    // The register file has no reset and starts from random values.
+    // tsim is given the same values so that a program that reads a
+    // register before writing it still compares.
+    const auto *rf0 = dut_.rootp->ts_core__DOT__u_regfile__DOT__regs.m_storage;
+    for (int i = 1; i < 32; ++i)
+      r.init_regs[i] = rf0[i];
 
     uint64_t drain = 0;
     while (r.cycles < max_cycles) {
@@ -218,9 +236,11 @@ private:
   std::vector<uint8_t> data_;
 };
 
-// Run the same image on tsim. Returns false if tsim did not reach EXIT.
+// Run the same image on tsim, starting from the given register values.
+// Returns false if tsim did not reach EXIT.
 bool run_reference(const std::vector<uint32_t> &code,
-                   const std::vector<uint8_t> &data, Result &r) {
+                   const std::vector<uint8_t> &data, const uint32_t *init,
+                   Result &r) {
   struct bus bus;
   struct hart hart;
   struct retire ret;
@@ -235,6 +255,8 @@ bool run_reference(const std::vector<uint32_t> &code,
   std::copy(data.begin(), data.end(), dram);
 
   hart_reset(&hart, kCodeBase);
+  for (int i = 1; i < 32; ++i)
+    hart.x[i] = init[i];
   bool ok = false;
   for (int n = 0; n < 1000000; ++n) {
     if (hart_step(&hart, &bus, &ret) != EXC_NONE) {
@@ -259,6 +281,29 @@ bool run_reference(const std::vector<uint32_t> &code,
 // Directed programs
 // ---------------------------------------------------------------------
 
+// Run a program on the core and on tsim and require identical final
+// registers and data. Returns the core's result for further checks.
+Result run_both(tb::Test &t, Harness &h, const Program &p,
+                const std::vector<uint8_t> &data, const char *what) {
+  Result ref;
+  Result dut = h.run(p.words(), data, 16 * (p.words().size() + 64));
+  if (!t.check(run_reference(p.words(), data, dut.init_regs, ref),
+               "%s: tsim did not reach EXIT", what))
+    return dut;
+  if (!t.check(dut.exited, "%s: core did not reach EXIT", what))
+    return dut;
+
+  for (int i = 1; i < 32; ++i)
+    t.check(dut.regs[i] == ref.regs[i], "%s: x%d got 0x%08x expected 0x%08x",
+            what, i, dut.regs[i], ref.regs[i]);
+  for (size_t i = 0; i < data.size(); ++i)
+    if (!t.check(dut.data[i] == ref.data[i],
+                 "%s: data[0x%03zx] got 0x%02x expected 0x%02x", what, i,
+                 dut.data[i], ref.data[i]))
+      break;
+  return dut;
+}
+
 void directed_arith(tb::Test &t, Harness &h) {
   Program p;
   p.emit(addi(1, 0, 5));
@@ -277,13 +322,12 @@ void directed_arith(tb::Test &t, Harness &h) {
   p.emit(enc_i(OPC_OP_IMM, 13, 7, 10, 0x0ff));              // andi
   // Write to x0 must not stick.
   p.emit(addi(0, 1, 1));
-  p.emit(add(14, 0, 1));                                    // 5
+  p.emit(add(14, 0, 0));                                    // 0
   p.finish();
 
   std::vector<uint8_t> data(kDataSize, 0);
-  Result r = h.run(p.words(), data, 2000);
+  Result r = run_both(t, h, p, data, "directed_arith");
 
-  t.check(r.exited, "directed_arith: no EXIT");
   t.check_eq(r.regs[1], 5, "x1");
   t.check_eq(r.regs[2], 0xfffffff9u, "x2");
   t.check_eq(r.regs[3], 0xfffffffeu, "x3 add");
@@ -294,10 +338,10 @@ void directed_arith(tb::Test &t, Harness &h) {
   t.check_eq(r.regs[8], 0xfffffffcu, "x8 srai");
   t.check_eq(r.regs[9], 0xfu, "x9 srli");
   t.check_eq(r.regs[10], 0xdeadaeefu, "x10 lui+addi");
-  t.check_eq(r.regs[11], kCodeBase + 11 * 12 + 0x1000, "x11 auipc");
+  t.check_eq(r.regs[11], kCodeBase + 11 * 4 + 0x1000, "x11 auipc");
   t.check_eq(r.regs[12], 0xdeadaeefu ^ 0xfffffff9u, "x12 xor");
   t.check_eq(r.regs[13], 0xefu, "x13 andi");
-  t.check_eq(r.regs[14], 5, "x14 x0 unchanged");
+  t.check_eq(r.regs[14], 0, "x14 x0 unchanged");
 }
 
 // Fibonacci by a loop that branches backwards, then stores the result
@@ -323,10 +367,9 @@ void directed_loop(tb::Test &t, Harness &h) {
   p.finish();
 
   std::vector<uint8_t> data(kDataSize, 0);
-  Result r = h.run(p.words(), data, 4000);
+  Result r = run_both(t, h, p, data, "directed_loop");
 
   const uint32_t fib30 = 832040; // 0x000cb228
-  t.check(r.exited, "directed_loop: no EXIT");
   t.check_eq(r.regs[1], fib30, "fib(30)");
   t.check_eq(r.regs[3], 0, "loop counter");
   t.check_eq(r.regs[5], 0x00000028u, "lb");
@@ -337,31 +380,206 @@ void directed_loop(tb::Test &t, Harness &h) {
 }
 
 // ---------------------------------------------------------------------
+// Hazards
+// ---------------------------------------------------------------------
+
+enum Producer { P_ALU, P_LUI, P_LOAD, P_JAL, P_NUM };
+enum Consumer { C_RS1, C_RS2, C_STORE, C_BRANCH, C_LOAD_ADDR, C_NUM };
+
+const char *const kProducerName[] = {"alu", "lui", "load", "jal"};
+const char *const kConsumerName[] = {"rs1", "rs2", "store", "branch",
+                                     "load-addr"};
+
+// Producer writes x5, consumer reads it `gap` instructions later. The
+// consumer leaves its result in x6, which is checked against a value
+// computed here. x7 holds the value x5 should have, for the branch
+// consumer, and x31 the data base.
+void hazard_case(tb::Test &t, Harness &h, Producer pk, Consumer ck, int gap) {
+  char what[64];
+  std::snprintf(what, sizeof(what), "hazard %s->%s gap %d", kProducerName[pk],
+                kConsumerName[ck], gap);
+
+  std::vector<uint8_t> data(kDataSize, 0);
+  auto put32 = [&](uint32_t off, uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+      data[off + i] = static_cast<uint8_t>(v >> (8 * i));
+  };
+
+  // For the load-address consumer x5 must be a data address that LUI can
+  // produce too; the word there is what the consumer loads.
+  const uint32_t addr_val = kDataBase;
+  const uint32_t word_at_addr = 0x600dcafe;
+  put32(0, word_at_addr);
+
+  Program p;
+  p.emit(lui(kRegData, kDataBase));
+  p.li(6, 0x55);
+  p.nops(4);
+
+  uint32_t v = 0;
+  switch (pk) {
+  case P_ALU:
+    v = (ck == C_LOAD_ADDR) ? addr_val : 0x12345678;
+    p.li(5, v); // the ADDI is the producer
+    break;
+  case P_LUI:
+    v = (ck == C_LOAD_ADDR) ? addr_val : 0xabcde000;
+    p.emit(lui(5, v));
+    break;
+  case P_LOAD:
+    v = (ck == C_LOAD_ADDR) ? addr_val : 0x89abcdef;
+    put32(0x40, v);
+    p.emit(lw(5, kRegData, 0x40));
+    break;
+  default: // P_JAL: link value is the address after the JAL
+    if (ck == C_LOAD_ADDR)
+      return; // not a data address
+    v = kCodeBase + p.here() + 4;
+    p.emit(jal(5, 4));
+    break;
+  }
+  // For the branch consumer x7 = v, set early so it is not a hazard.
+  // Patched into the start of the program.
+  p.nops(gap);
+
+  uint32_t exp6 = 0;
+  switch (ck) {
+  case C_RS1:
+    p.emit(addi(6, 5, 1));
+    exp6 = v + 1;
+    break;
+  case C_RS2:
+    p.emit(enc_r(OPC_OP, 6, 4, 0, 5, 0)); // xor x6, x0, x5
+    exp6 = v;
+    break;
+  case C_STORE:
+    p.emit(sw(5, kRegData, 0x80));
+    p.nops(4);
+    p.emit(lw(6, kRegData, 0x80));
+    exp6 = v;
+    break;
+  case C_BRANCH:
+    // Taken only if the forwarded x5 is right; the skipped instruction
+    // is in the branch shadow, so this also checks the flush.
+    p.emit(beq(5, 7, 8));
+    p.emit(addi(6, 0, -1));
+    exp6 = 0x55;
+    break;
+  default: // C_LOAD_ADDR
+    p.emit(lw(6, 5, 0));
+    exp6 = word_at_addr;
+    break;
+  }
+  p.nops(4);
+  p.finish();
+
+  if (ck == C_BRANCH) {
+    // x7 = v ahead of everything else: prepend by rebuilding.
+    Program q;
+    q.li(7, v);
+    const uint32_t shift = q.here();
+    for (uint32_t w : p.words())
+      q.emit(w);
+    // A JAL link value moves with the code.
+    if (pk == P_JAL) {
+      Program r;
+      r.li(7, v + shift);
+      for (uint32_t w : p.words())
+        r.emit(w);
+      q = r;
+    }
+    p = q;
+  }
+
+  Result r = run_both(t, h, p, data, what);
+  if (pk == P_JAL && ck == C_BRANCH)
+    return; // exact value covered by tsim comparison
+  t.check(r.regs[6] == exp6, "%s: x6 got 0x%08x expected 0x%08x", what,
+          r.regs[6], exp6);
+}
+
+void hazards(tb::Test &t, Harness &h) {
+  for (int pk = 0; pk < P_NUM; ++pk)
+    for (int ck = 0; ck < C_NUM; ++ck)
+      for (int gap = 0; gap < 4; ++gap)
+        hazard_case(t, h, static_cast<Producer>(pk), static_cast<Consumer>(ck),
+                    gap);
+}
+
+// Three branches in a row, each to its own landing pad. The first taken
+// branch decides x6; if none is taken, execution falls through.
+void back_to_back_branches(tb::Test &t, Harness &h) {
+  for (int mask = 0; mask < 8; ++mask) {
+    char what[48];
+    std::snprintf(what, sizeof(what), "branches taken mask %d", mask);
+
+    Program p;
+    p.emit(addi(1, 0, 1));
+    p.emit(addi(2, 0, (mask & 1) ? 1 : 2));
+    p.emit(addi(3, 0, (mask & 2) ? 1 : 2));
+    p.emit(addi(4, 0, (mask & 4) ? 1 : 2));
+    p.emit(addi(6, 0, 0));
+    // b1 at +0, b2 at +4, b3 at +8, fall-through at +12; pads follow.
+    const uint32_t b = p.here();
+    p.emit(beq(1, 2, 0));
+    p.emit(beq(1, 3, 0));
+    p.emit(beq(1, 4, 0));
+    p.emit(addi(6, 6, 1));
+    p.emit(jal(0, 0));
+    const uint32_t l1 = p.here();
+    p.emit(addi(6, 6, 2));
+    p.emit(jal(0, 0));
+    const uint32_t l2 = p.here();
+    p.emit(addi(6, 6, 4));
+    p.emit(jal(0, 0));
+    const uint32_t l3 = p.here();
+    p.emit(addi(6, 6, 8));
+    const uint32_t end = p.here();
+    p.patch(b + 0, beq(1, 2, static_cast<int32_t>(l1 - b)));
+    p.patch(b + 4, beq(1, 3, static_cast<int32_t>(l2 - b - 4)));
+    p.patch(b + 8, beq(1, 4, static_cast<int32_t>(l3 - b - 8)));
+    p.patch(b + 16, jal(0, static_cast<int32_t>(end - b - 16)));
+    p.patch(l1 + 4, jal(0, static_cast<int32_t>(end - l1 - 4)));
+    p.patch(l2 + 4, jal(0, static_cast<int32_t>(end - l2 - 4)));
+    p.finish();
+
+    uint32_t exp = (mask & 1) ? 2 : (mask & 2) ? 4 : (mask & 4) ? 8 : 1;
+    std::vector<uint8_t> data(kDataSize, 0);
+    Result r = run_both(t, h, p, data, what);
+    t.check(r.regs[6] == exp, "%s: x6 got %u expected %u", what, r.regs[6],
+            exp);
+  }
+}
+
+// ---------------------------------------------------------------------
 // Random programs against tsim
 // ---------------------------------------------------------------------
 
-uint32_t pick_reg(tb::Test &t) { return 1 + t.below(29); } // x1..x29
+// Registers are drawn mostly from a small set so that most instructions
+// depend on one of the few before them.
+uint32_t pick_reg(tb::Test &t) {
+  return t.below(4) ? 1 + t.below(6) : 1 + t.below(29); // x1..x29
+}
 
 void gen_random(tb::Test &t, Program &p, int n) {
   for (uint32_t r = 1; r < 30; ++r)
     p.li(r, t.operand());
   p.emit(lui(kRegData, kDataBase));
 
-  // Forward branches and jumps are patched once their target slot
-  // exists.
+  // Forward branches and jumps are patched once their target exists.
   struct Fixup {
-    uint32_t at;
-    uint32_t target_slot;
+    uint32_t at;     // byte offset of the branch, JAL or AUIPC
+    uint32_t target; // index of the target instruction
     uint32_t inst;
-    int kind; // 0 branch, 1 jal, 2 jalr (at is the auipc)
+    int kind; // 0 branch, 1 jal, 2 auipc+jalr
   };
   std::vector<Fixup> fix;
-  std::vector<uint32_t> jalr_slots; // never a target: AUIPC would be skipped
-  uint32_t slot = p.here() / 12;
+  std::vector<uint32_t> no_target; // JALRs: landing there skips the AUIPC
 
-  for (int i = 0; i < n; ++i, ++slot) {
+  for (int i = 0; i < n; ++i) {
+    const uint32_t idx = p.here() / 4;
     uint32_t rd = pick_reg(t), rs1 = pick_reg(t), rs2 = pick_reg(t);
-    switch (t.below(10)) {
+    switch (t.below(12)) {
     case 0:
     case 1:
     case 2: {
@@ -386,66 +604,64 @@ void gen_random(tb::Test &t, Program &p, int n) {
     case 5:
       p.emit(t.coin() ? lui(rd, t.u32()) : enc_u(OPC_AUIPC, rd, t.u32()));
       break;
-    case 6: {
+    case 6:
+    case 7: {
       static const uint32_t ld_f3[] = {0, 1, 2, 4, 5};
       uint32_t f3 = ld_f3[t.below(5)];
       uint32_t off = t.below(kDataSize / 2) & ~((1u << (f3 & 3)) - 1);
       p.emit(enc_i(OPC_LOAD, rd, f3, kRegData, off));
       break;
     }
-    case 7: {
+    case 8: {
       uint32_t f3 = t.below(3);
       uint32_t off = t.below(kDataSize / 2) & ~((1u << f3) - 1);
       p.emit(enc_s(OPC_STORE, f3, kRegData, rs2, off));
       break;
     }
-    case 8: {
+    case 9:
+    case 10: {
       static const uint32_t br_f3[] = {0, 1, 4, 5, 6, 7};
       uint32_t inst = enc_b(OPC_BRANCH, br_f3[t.below(6)], rs1, rs2, 0);
-      fix.push_back({p.here(), slot + 1 + t.below(4), inst, 0});
+      fix.push_back({p.here(), idx + 1 + t.below(4), inst, 0});
       p.emit(inst);
       break;
     }
     default:
       if (t.coin()) {
         uint32_t inst = enc_j(OPC_JAL, rd, 0);
-        fix.push_back({p.here(), slot + 1 + t.below(4), inst, 1});
+        fix.push_back({p.here(), idx + 1 + t.below(4), inst, 1});
         p.emit(inst);
       } else {
-        // AUIPC then JALR through it; bit 0 of the offset is set at
-        // random to check that the core clears it.
+        // AUIPC then JALR straight away, so the base is forwarded from
+        // MEM. Bit 0 of the offset is set at random; the core must
+        // clear it.
         uint32_t tmp = pick_reg(t);
-        fix.push_back({p.here(), slot + 2 + t.below(4),
+        fix.push_back({p.here(), idx + 2 + t.below(4),
                        enc_i(OPC_JALR, rd, 0, tmp, t.below(2)), 2});
         p.emit(enc_u(OPC_AUIPC, tmp, 0));
         p.emit(enc_i(OPC_JALR, rd, 0, tmp, 0));
-        jalr_slots.push_back(++slot);
+        no_target.push_back(idx + 1);
       }
       break;
     }
   }
-  // Landing pad for jumps that run past the last random slot. Targets
-  // are at most six slots ahead, one more if moved off a JALR.
-  for (int i = 0; i < 8; ++i)
-    p.emit(kNop);
+  // Landing pad for jumps past the last random instruction.
+  p.nops(8);
 
   for (const Fixup &f : fix) {
-    uint32_t ts = f.target_slot;
-    while (std::find(jalr_slots.begin(), jalr_slots.end(), ts) !=
-           jalr_slots.end())
-      ++ts;
-    uint32_t target = ts * 12;
-    int32_t off = static_cast<int32_t>(target - f.at);
-    if (f.kind == 0) {
-      p.patch(f.at, f.inst | enc_b(0, 0, 0, 0, static_cast<uint32_t>(off)));
-    } else if (f.kind == 1) {
-      p.patch(f.at, f.inst | enc_j(0, 0, static_cast<uint32_t>(off)));
-    } else {
-      // The AUIPC is at f.at, the JALR one slot later; the offset is
-      // relative to the AUIPC and added to the bit-0 noise already in
-      // the immediate.
-      p.patch(f.at + 12, f.inst + (static_cast<uint32_t>(off) << 20));
-    }
+    uint32_t ti = f.target;
+    while (std::find(no_target.begin(), no_target.end(), ti) !=
+           no_target.end())
+      ++ti;
+    const uint32_t off = ti * 4 - f.at;
+    if (f.kind == 0)
+      p.patch(f.at, f.inst | enc_b(0, 0, 0, 0, off));
+    else if (f.kind == 1)
+      p.patch(f.at, f.inst | enc_j(0, 0, off));
+    else
+      // The offset is relative to the AUIPC and adds to the bit-0
+      // noise already in the immediate.
+      p.patch(f.at + 4, f.inst + (off << 20));
   }
   p.finish();
 }
@@ -459,23 +675,9 @@ void random_vs_tsim(tb::Test &t, Harness &h, int programs, int length) {
     for (auto &b : data)
       b = static_cast<uint8_t>(t.u32());
 
-    Result ref;
-    if (!t.check(run_reference(p.words(), data, ref),
-                 "program %d: tsim did not reach EXIT", k))
-      continue;
-    Result dut = h.run(p.words(), data, 64 * (p.words().size() + 16));
-    if (!t.check(dut.exited, "program %d: core did not reach EXIT", k))
-      continue;
-
-    for (int i = 1; i < 32; ++i)
-      t.check(dut.regs[i] == ref.regs[i],
-              "program %d: x%d got 0x%08x expected 0x%08x", k, i, dut.regs[i],
-              ref.regs[i]);
-    for (uint32_t i = 0; i < kDataSize; ++i)
-      if (!t.check(dut.data[i] == ref.data[i],
-                   "program %d: data[0x%03x] got 0x%02x expected 0x%02x", k,
-                   i, dut.data[i], ref.data[i]))
-        break;
+    char what[32];
+    std::snprintf(what, sizeof(what), "program %d", k);
+    run_both(t, h, p, data, what);
   }
 }
 
@@ -490,7 +692,9 @@ int main(int argc, char **argv) {
 
   directed_arith(t, h);
   directed_loop(t, h);
-  random_vs_tsim(t, h, 200, 300);
+  hazards(t, h);
+  back_to_back_branches(t, h);
+  random_vs_tsim(t, h, 300, 300);
 
   return t.finish();
 }
