@@ -24,14 +24,16 @@ $(ISA_OUT)/rv32i/%.elf: $(ISA_DIR)/rv32i/%.S $(ISA_DEPS)
 	@echo "AS    $<"
 	@$(RISCV_CC) $(ISA_CFLAGS) -o $@ $(ISA_DIR)/common/crt0.S $<
 
-# A test passes when tsim exits 0. A failing case writes its number to
-# EXIT and tsim stays quiet; an exception or a runaway test makes tsim
+# $(call run_elfs,<label>,<command>) runs <command> on every ISA ELF.
+# A test passes when the command exits 0. A failing case writes its
+# number to EXIT and the simulator stays quiet; anything else (an
+# exception, a runaway test, a lockstep mismatch) makes the simulator
 # print the reason on stderr, which is shown instead.
-test-isa: $(ISA_ELFS) $(TSIM_OUT)/tsim
+define run_elfs
 	@fail=0; \
 	for elf in $(ISA_ELFS); do \
 	  name=$$(basename $$elf .elf); \
-	  err=$$($(TSIM_OUT)/tsim --max-insns=$(ISA_MAX_INSNS) $$elf 2>&1); \
+	  err=$$($(2) $$elf 2>&1 >/dev/null); \
 	  rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    fail=1; \
@@ -40,4 +42,8 @@ test-isa: $(ISA_ELFS) $(TSIM_OUT)/tsim
 	  fi; \
 	done; \
 	if [ $$fail -ne 0 ]; then exit 1; fi; \
-	echo "[isa] PASS ($(words $(ISA_ELFS)) programs)"
+	echo "[$(1)] PASS ($(words $(ISA_ELFS)) programs)"
+endef
+
+test-isa: $(ISA_ELFS) $(TSIM_OUT)/tsim
+	$(call run_elfs,isa,$(TSIM_OUT)/tsim --max-insns=$(ISA_MAX_INSNS))
