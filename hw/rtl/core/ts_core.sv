@@ -31,6 +31,11 @@
 //
 // CSR and system instructions decode but do nothing, illegal
 // instructions are ignored, and there are no traps.
+//
+// Every instruction that completes appears once on the rvfi_* port in
+// WB, in program order, with what it did to the register file and
+// memory. The fields follow tsim's retirement record so that the two
+// can be compared instruction by instruction.
 
 module ts_core
   import ts_pkg::*;
@@ -51,7 +56,20 @@ module ts_core
   output logic [3:0]  dmem_be_o,
   output logic [31:0] dmem_addr_o,
   output logic [31:0] dmem_wdata_o,
-  input  logic [31:0] dmem_rdata_i
+  input  logic [31:0] dmem_rdata_i,
+
+  // Retirement port.
+  output logic        rvfi_valid_o,
+  output logic [31:0] rvfi_pc_o,
+  output logic [31:0] rvfi_insn_o,
+  output logic [31:0] rvfi_next_pc_o,
+  output logic [4:0]  rvfi_rd_o,        // 0 if no register is written
+  output logic [31:0] rvfi_rd_wdata_o,
+  output logic        rvfi_mem_valid_o,
+  output logic        rvfi_mem_we_o,
+  output logic [2:0]  rvfi_mem_size_o,  // bytes
+  output logic [31:0] rvfi_mem_addr_o,
+  output logic [31:0] rvfi_mem_data_o   // stored, or loaded before extension
 );
 
   // Pipeline control, driven further down.
@@ -152,6 +170,7 @@ module ts_core
 
   // ID/EX
   logic [31:0] ex_pc_q;
+  logic [31:0] ex_inst_q;
   logic [31:0] ex_rs1_q;
   logic [31:0] ex_rs2_q;
 
@@ -159,12 +178,14 @@ module ts_core
     if (!rst_ni) begin
       ex_valid_q <= 1'b0;
       ex_pc_q    <= '0;
+      ex_inst_q  <= '0;
       ex_ctrl_q  <= '0;
       ex_rs1_q   <= '0;
       ex_rs2_q   <= '0;
     end else begin
       ex_valid_q <= id_valid_q && !stall && !ex_redirect;
       ex_pc_q    <= id_pc_q;
+      ex_inst_q  <= id_inst;
       ex_ctrl_q  <= id_ctrl;
       ex_rs1_q   <= id_rs1_val;
       ex_rs2_q   <= id_rs2_val;
@@ -244,8 +265,18 @@ module ts_core
 
   assign ex_result = (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
 
+  // Address of the next instruction in program order, for retirement.
+  // JAL redirected from ID, but the ALU has its target here as well.
+  logic [31:0] ex_next_pc;
+
+  assign ex_next_pc = ex_ctrl_q.jal ? ex_alu :
+                      ex_redirect   ? ex_target : ex_pc4;
+
   // EX/MEM
   logic [31:0] mem_rs2_q;
+  logic [31:0] mem_pc_q;
+  logic [31:0] mem_inst_q;
+  logic [31:0] mem_next_pc_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -253,11 +284,17 @@ module ts_core
       mem_ctrl_q   <= '0;
       mem_result_q <= '0;
       mem_rs2_q    <= '0;
+      mem_pc_q      <= '0;
+      mem_inst_q    <= '0;
+      mem_next_pc_q <= '0;
     end else begin
       mem_valid_q  <= ex_valid_q;
       mem_ctrl_q   <= ex_ctrl_q;
       mem_result_q <= ex_result;
       mem_rs2_q    <= ex_rs2;
+      mem_pc_q      <= ex_pc_q;
+      mem_inst_q    <= ex_inst_q;
+      mem_next_pc_q <= ex_next_pc;
     end
   end
 
@@ -292,16 +329,32 @@ module ts_core
   ctrl_t       wb_ctrl_q;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [31:0] wb_result_q;
+  logic [31:0] wb_pc_q;
+  logic [31:0] wb_inst_q;
+  logic [31:0] wb_next_pc_q;
+  logic [31:0] wb_store_q;   // store data, unshifted, unused bytes zero
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wb_valid_q  <= 1'b0;
       wb_ctrl_q   <= '0;
       wb_result_q <= '0;
+      wb_pc_q      <= '0;
+      wb_inst_q    <= '0;
+      wb_next_pc_q <= '0;
+      wb_store_q   <= '0;
     end else begin
       wb_valid_q  <= mem_valid_q;
       wb_ctrl_q   <= mem_ctrl_q;
       wb_result_q <= mem_result_q;
+      wb_pc_q      <= mem_pc_q;
+      wb_inst_q    <= mem_inst_q;
+      wb_next_pc_q <= mem_next_pc_q;
+      unique case (mem_ctrl_q.mem_size[1:0])
+        2'b00:   wb_store_q <= {24'b0, mem_rs2_q[7:0]};
+        2'b01:   wb_store_q <= {16'b0, mem_rs2_q[15:0]};
+        default: wb_store_q <= mem_rs2_q;
+      endcase
     end
   end
 
@@ -326,5 +379,35 @@ module ts_core
   assign wb_we  = wb_valid_q && wb_ctrl_q.rd_we;
   assign wb_rd  = wb_ctrl_q.rd;
   assign wb_val = wb_ctrl_q.mem_re ? wb_load : wb_result_q;
+
+  // ---------------------------------------------------------------------
+  // Retirement
+  // ---------------------------------------------------------------------
+  logic [31:0] wb_load_unext;
+
+  always_comb begin
+    unique case (wb_ctrl_q.mem_size[1:0])
+      2'b00:   wb_load_unext = {24'b0, wb_load_raw[7:0]};
+      2'b01:   wb_load_unext = {16'b0, wb_load_raw};
+      default: wb_load_unext = dmem_rdata_i;
+    endcase
+
+    unique case (wb_ctrl_q.mem_size[1:0])
+      2'b00:   rvfi_mem_size_o = 3'd1;
+      2'b01:   rvfi_mem_size_o = 3'd2;
+      default: rvfi_mem_size_o = 3'd4;
+    endcase
+  end
+
+  assign rvfi_valid_o     = wb_valid_q;
+  assign rvfi_pc_o        = wb_pc_q;
+  assign rvfi_insn_o      = wb_inst_q;
+  assign rvfi_next_pc_o   = wb_next_pc_q;
+  assign rvfi_rd_o        = wb_we ? wb_rd : 5'd0;
+  assign rvfi_rd_wdata_o  = wb_we ? wb_val : 32'd0;
+  assign rvfi_mem_valid_o = wb_ctrl_q.mem_re || wb_ctrl_q.mem_we;
+  assign rvfi_mem_we_o    = wb_ctrl_q.mem_we;
+  assign rvfi_mem_addr_o  = wb_result_q;
+  assign rvfi_mem_data_o  = wb_ctrl_q.mem_we ? wb_store_q : wb_load_unext;
 
 endmodule
