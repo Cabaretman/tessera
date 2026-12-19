@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D005
-Next increment: D006 (retirement trace and lockstep co-simulation)
+Last completed increment: D006
+Next increment: D007 (random instruction generator)
 
 ## Current state
 
@@ -11,12 +11,13 @@ load followed by a dependent instruction stalls one cycle, JAL
 redirects from ID with one bubble, and taken branches, JALR and FENCE.I
 redirect from EX with two. Code needs no scheduling. CSR and system
 instructions are no-ops, and there are no traps or misalignment checks.
+Each completed instruction is reported once on the rvfi_* retirement
+port in WB.
 
 tsim runs RV32I ELF executables built by GCC, and every RV32I
-instruction has a directed test program that passes on it. The ISA
-tests do not run on the core yet; that is D006, which also adds a
-retirement port so the core can be checked against tsim instruction by
-instruction instead of only on final state.
+instruction has a directed test program. cosim (sim/cosim) runs an ELF
+on the core and on tsim together and compares each retirement; all 38
+ISA tests pass under it, FENCE.I self-modifying code included.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -44,6 +45,24 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-19 D006
+
+- ts_core: retirement port (rvfi_*) in WB with pc, instruction, next
+  pc, register write and memory access, in the same shape as tsim's
+  retirement record. Load data is reported before extension and store
+  data before lane shifting, as tsim does.
+- sim/cosim: Verilator harness that gives the core and tsim separate
+  copies of tsim's bus model, loads the same ELF into both, places a
+  two-instruction jump stub at the reset vector, and checks every
+  retirement against one tsim step. The first difference stops the run
+  with both records printed. `make test-cosim` runs the ISA suite this
+  way and is part of `make test`.
+- The ELF test runner in sw/tests/tests.mk is shared by test-isa and
+  test-cosim.
+- Checked by breaking SLTU in the ALU (reported at the first SLTU/SLTIU
+  that differs, instruction 63 of sltu) and by removing the branch
+  flush (reported at the first wrong-path instruction).
 
 ### 2026-12-18 D005
 

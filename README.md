@@ -9,11 +9,13 @@ yet.
 What exists today is the start of the core: a five-stage pipeline with
 forwarding, a load-use stall and branch flushes, built from a decoder,
 ALU, register file, immediate generator and branch unit. Each unit has a
-randomised testbench against a C++ model. The pipeline's testbench runs
-random programs on it and compares the results with tsim, a plain C
-simulator for RV32I. There is also one small assembly test program per
-RV32I instruction; they pass on tsim, and running them on the pipeline
-is next.
+randomised testbench against a C++ model.
+
+The core is checked against tsim, a plain C simulator for RV32I. cosim
+runs a program on both at once and compares every instruction the core
+retires, so a bug shows up at the first instruction it affects. There is
+one small assembly test program per RV32I instruction, and all of them
+pass this way.
 
 Building
 --------
@@ -25,7 +27,7 @@ yours has another name.
 
     make lint
     make test
-    make test-core       # or alu, regfile, immgen, branch, decoder, tsim, isa
+    make test-core       # or alu, regfile, immgen, branch, decoder, tsim, isa, cosim
 
 tsim takes a statically linked rv32i ELF:
 
@@ -33,6 +35,10 @@ tsim takes a statically linked rv32i ELF:
     build/tsim/tsim --trace prog.elf
 
 The program ends the run by writing its exit status to 0x10004000.
+cosim takes the same ELF and runs it on the RTL core in lockstep:
+
+    make cosim
+    build/cosim/cosim --trace prog.elf
 
 Tests run with seed 1 unless TB_SEED is set.
 
@@ -42,6 +48,7 @@ Layout
     hw/rtl/core   the CPU
     hw/tb         testbenches
     sim/tsim      reference simulator
+    sim/cosim     core against tsim, instruction by instruction
     sw/tests      bare-metal test programs
     docs          design notes, roadmap, status
 
