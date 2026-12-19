@@ -19,8 +19,9 @@ all: lint test
 include sim/sim.mk
 include hw/hw.mk
 include sw/tests/tests.mk
+include sim/cosim/cosim.mk
 
-test: test-hw test-tsim test-isa
+test: test-hw test-tsim test-isa test-cosim
 
 clean:
 	rm -rf -- ./build
