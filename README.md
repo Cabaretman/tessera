@@ -15,19 +15,20 @@ The core is checked against tsim, a plain C simulator for RV32I. cosim
 runs a program on both at once and compares every instruction the core
 retires, so a bug shows up at the first instruction it affects. There is
 one small assembly test program per RV32I instruction, and all of them
-pass this way.
+pass this way, as do 200 random programs from tools/tgen on every run.
 
 Building
 --------
 
-You need Verilator (CI uses 5.020), a C++17 compiler, and a RISC-V
-cross GCC for the test programs (riscv64-unknown-elf-gcc; Debian and
+You need Verilator (CI uses 5.020), a C++17 compiler, Python 3, and a
+RISC-V cross GCC for the test programs (riscv64-unknown-elf-gcc; Debian and
 Ubuntu package it as gcc-riscv64-unknown-elf). Set RISCV_PREFIX if
 yours has another name.
 
     make lint
     make test
-    make test-core       # or alu, regfile, immgen, branch, decoder, tsim, isa, cosim
+    make test-core       # or alu, regfile, immgen, branch, decoder, tsim,
+                         # isa, cosim, random
 
 tsim takes a statically linked rv32i ELF:
 
@@ -40,6 +41,10 @@ cosim takes the same ELF and runs it on the RTL core in lockstep:
     make cosim
     build/cosim/cosim --trace prog.elf
 
+The random batch is seeded from TB_SEED like the testbenches. A failing
+program is left in build/sw/random/ as assembly next to its ELF, with
+its seed in the first line, so it can be rerun on its own.
+
 Tests run with seed 1 unless TB_SEED is set.
 
 Layout
@@ -50,6 +55,7 @@ Layout
     sim/tsim      reference simulator
     sim/cosim     core against tsim, instruction by instruction
     sw/tests      bare-metal test programs
+    tools/tgen    random test program generator
     docs          design notes, roadmap, status
 
 docs/design.md is the plan for the whole system (RV32IMA, M/S/U modes,

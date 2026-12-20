@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D006
-Next increment: D007 (random instruction generator)
+Last completed increment: D007
+Next increment: D008 (multiply)
 
 ## Current state
 
@@ -18,6 +18,10 @@ tsim runs RV32I ELF executables built by GCC, and every RV32I
 instruction has a directed test program. cosim (sim/cosim) runs an ELF
 on the core and on tsim together and compares each retirement; all 38
 ISA tests pass under it, FENCE.I self-modifying code included.
+
+tgen (tools/tgen) writes constrained-random RV32I programs. `make test`
+runs a batch of 200 under cosim, seeded from TB_SEED, so CI covers a
+fixed batch and a new one on every push.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -45,6 +49,29 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-20 D007
+
+- tools/tgen/tgen.py: random RV32I programs as assembly, linked with
+  the ISA test crt0 and linker script. Each program draws its own
+  profile from the seed: how many registers it uses (3 to 28), how
+  strongly sources favour the last three destinations, and the mix of
+  ALU, memory, branch, jump, loop and miscellaneous blocks. Memory
+  traffic stays in a 2 KiB sandbox, with some addresses computed from
+  data so that they pass through forwarding. Branches and jumps go
+  forward, loops are counted on a reserved register, and JALR targets
+  have bit 0 set at random. A self-modifying block patches a NOP into
+  an ADDI and runs it after FENCE.I.
+- `make test-random` (part of `make test`) generates RAND_COUNT
+  programs, 200 by default, of about 400 instructions and runs them
+  under cosim. A batch is cached under build/sw/random/ by seed, count
+  and length.
+- Faults that the batch was checked against, with the number of the
+  200 programs that caught each: no MEM forwarding 200, no WB
+  forwarding of rs2 195, no load-use stall 177, dead skid
+  register 184, no kill after JAL 200, unforwarded store data 158,
+  no FENCE.I redirect 188 (0 before the self-modifying block was
+  added).
 
 ### 2026-12-19 D006
 
