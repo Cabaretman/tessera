@@ -6,15 +6,16 @@ boots its own kernel to a desktop, with programs built by my own
 assembler and C compiler. Everything runs in Verilator for now; no FPGA
 yet.
 
-What exists today is the start of the core: a five-stage pipeline with
-forwarding, a load-use stall and branch flushes, built from a decoder,
-ALU, register file, immediate generator and branch unit. Each unit has a
-randomised testbench against a C++ model.
+What exists today is the start of the core: a five-stage RV32I pipeline
+with forwarding, a load-use stall, branch flushes and the M-extension
+multiplies, built from a decoder, ALU, multiplier, register file,
+immediate generator and branch unit. Each unit has a randomised
+testbench against a C++ model.
 
 The core is checked against tsim, a plain C simulator for RV32I. cosim
 runs a program on both at once and compares every instruction the core
 retires, so a bug shows up at the first instruction it affects. There is
-one small assembly test program per RV32I instruction, and all of them
+one small assembly test program per instruction, and all of them
 pass this way, as do 200 random programs from tools/tgen on every run.
 
 Building
@@ -27,7 +28,7 @@ yours has another name.
 
     make lint
     make test
-    make test-core       # or alu, regfile, immgen, branch, decoder, tsim,
+    make test-core       # or alu, regfile, immgen, branch, decoder, mul, tsim,
                          # isa, cosim, random
 
 tsim takes a statically linked rv32i ELF:

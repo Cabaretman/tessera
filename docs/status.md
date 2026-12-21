@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D007
-Next increment: D008 (multiply)
+Last completed increment: D008
+Next increment: D009 (divide)
 
 ## Current state
 
@@ -9,7 +9,10 @@ ts_core wires the datapath units into a five-stage pipeline with
 synchronous instruction and data ports. EX forwards from MEM and WB, a
 load followed by a dependent instruction stalls one cycle, JAL
 redirects from ID with one bubble, and taken branches, JALR and FENCE.I
-redirect from EX with two. Code needs no scheduling. CSR and system
+redirect from EX with two. MUL, MULH, MULHSU and MULHU run on a
+two-stage multiplier across EX and MEM; a dependent instruction right
+behind one stalls a cycle, as after a load. The divides are still
+illegal. Code needs no scheduling. CSR and system
 instructions are no-ops, and there are no traps or misalignment checks.
 Each completed instruction is reported once on the rvfi_* retirement
 port in WB.
@@ -31,12 +34,13 @@ fixed batch and a new one on every push.
 | immediates   | hw/rtl/core/ts_immgen.sv     | hw/tb/immgen         |
 | branch       | hw/rtl/core/ts_branch.sv     | hw/tb/branch         |
 | decoder      | hw/rtl/core/ts_decoder.sv    | hw/tb/decoder        |
+| multiplier   | hw/rtl/core/ts_mul.sv        | hw/tb/mul            |
 | core         | hw/rtl/core/ts_core.sv       | hw/tb/core           |
 
-Decoder coverage: RV32I, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. M and A
-encodings decode as illegal.
+Decoder coverage: RV32I, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI, and the
+M-extension multiplies. Divides and A encodings decode as illegal.
 
-tsim (sim/tsim): RV32I, flat ROM + DRAM, system controller EXIT
+tsim (sim/tsim): RV32I plus the multiplies, flat ROM + DRAM, system controller EXIT
 register, ELF32 loader, --trace. Exceptions stop the run (exit status
 3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
 are no-ops.
@@ -49,6 +53,28 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-21 D008
+
+- ts_mul: 33x33 signed multiplier in two stages. EX registers four
+  17x17 partial products, MEM adds them and picks the low or high word.
+  Unit testbench against a 128-bit reference: every op on every pair of
+  12 boundary values, then 1M random operations back to back.
+- Decoder: MUL/MULH/MULHSU/MULHU set ctrl.mul and ctrl.mul_op; DIV and
+  REM stay illegal. Decoder testbench and its legality predicate cover
+  the new encodings.
+- tsim: the four multiplies, tested against high words computed from
+  the unsigned product with sign corrections rather than tsim's own
+  64-bit signed arithmetic.
+- ts_core: the product goes into WB from MEM and is forwarded from WB
+  only; the load-use stall now covers a multiply in EX as well.
+- sw/tests/rv32m: one directed program per multiply. ISA tests now
+  build with -march=rv32im. Core testbench and tgen include the
+  multiplies; the core hazard matrix has MUL as a producer.
+- Checked: a wrong MULHSU in tsim and two multiplier faults are caught
+  by the unit tests; removing the multiply stall fails the hazard
+  tests, 4 of the 42 ISA programs under cosim, and 159 of 200 random
+  programs.
 
 ### 2026-12-20 D007
 
