@@ -94,6 +94,14 @@ package ts_pkg;
     WB_CSR = 2'd3
   } wb_sel_e;
 
+  // Multiply result selection; funct3[1:0] of MUL/MULH/MULHSU/MULHU.
+  typedef enum logic [1:0] {
+    MUL_LO   = 2'b00,  // low word, signedness irrelevant
+    MUL_HSS  = 2'b01,  // high word, signed x signed
+    MUL_HSU  = 2'b10,  // high word, signed x unsigned
+    MUL_HUU  = 2'b11   // high word, unsigned x unsigned
+  } mul_op_e;
+
   // CSR access type; funct3[1:0] of the Zicsr encodings. funct3[2]
   // selects the immediate form and is carried separately.
   typedef enum logic [1:0] {
@@ -133,6 +141,8 @@ package ts_pkg;
     logic        mem_re;
     logic        mem_we;
     logic [2:0]  mem_size;
+    logic        mul;
+    mul_op_e     mul_op;
     logic        csr;
     csr_op_e     csr_op;
     logic [11:0] csr_addr;

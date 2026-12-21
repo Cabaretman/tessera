@@ -25,6 +25,8 @@ module tb_decoder_top
   output logic        mem_re_o,
   output logic        mem_we_o,
   output logic [2:0]  mem_size_o,
+  output logic        mul_o,
+  output logic [1:0]  mul_op_o,
   output logic        csr_o,
   output logic [1:0]  csr_op_o,
   output logic [11:0] csr_addr_o,
@@ -64,6 +66,8 @@ module tb_decoder_top
   assign mem_re_o   = c.mem_re;
   assign mem_we_o   = c.mem_we;
   assign mem_size_o = c.mem_size;
+  assign mul_o      = c.mul;
+  assign mul_op_o   = c.mul_op;
   assign csr_o      = c.csr;
   assign csr_op_o   = c.csr_op;
   assign csr_addr_o = c.csr_addr;
