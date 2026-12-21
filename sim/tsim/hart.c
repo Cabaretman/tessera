@@ -110,6 +110,23 @@ static uint32_t alu(uint32_t f3, bool alt, uint32_t a, uint32_t b)
 	}
 }
 
+/*
+ * MUL, MULH, MULHSU, MULHU by funct3. Every product of a 32-bit signed
+ * or unsigned operand with a 32-bit unsigned one fits in 64 bits, so
+ * the high word is exact in two's complement.
+ */
+static uint32_t mul(uint32_t f3, uint32_t a, uint32_t b)
+{
+	const int64_t sa = (int32_t)a, sb = (int32_t)b;
+
+	switch (f3) {
+	case 0: return a * b;
+	case 1: return (uint32_t)((uint64_t)(sa * sb) >> 32);
+	case 2: return (uint32_t)(((uint64_t)sa * b) >> 32);
+	default: return (uint32_t)(((uint64_t)a * b) >> 32);
+	}
+}
+
 static bool branch_taken(uint32_t f3, uint32_t a, uint32_t b)
 {
 	switch (f3) {
@@ -242,6 +259,14 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	}
 
 	case OPC_OP:
+		if (f7 == 0x01) {
+			/* M extension. The divides arrive with the divider. */
+			if (f3 > 3)
+				return raise(h, EXC_ILLEGAL, inst);
+			wb = true;
+			val = mul(f3, a, c);
+			break;
+		}
 		if (f7 != 0 && !(f7 == 0x20 && (f3 == 0 || f3 == 5)))
 			return raise(h, EXC_ILLEGAL, inst);
 		wb = true;

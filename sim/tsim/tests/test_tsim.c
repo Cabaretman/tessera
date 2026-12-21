@@ -128,6 +128,45 @@ static void test_bus(void)
 	bus.syscon.exited = false;
 }
 
+/*
+ * High words from the unsigned product with the usual corrections for
+ * negative operands, as opposed to the hart's 64-bit signed arithmetic.
+ */
+static uint32_t ref_mul(unsigned f3, uint32_t a, uint32_t b)
+{
+	uint32_t hu = (uint32_t)(((uint64_t)a * b) >> 32);
+
+	switch (f3) {
+	case 0: return a * b;
+	case 1: return hu - ((a >> 31) ? b : 0) - ((b >> 31) ? a : 0);
+	case 2: return hu - ((a >> 31) ? b : 0);
+	default: return hu;
+	}
+}
+
+static void test_mul(void)
+{
+	static const uint32_t edges[] = {
+		0, 1, 2, 0xffff, 0x10000, 0x7fffffff, 0x80000000,
+		0x80000001, 0xfffffffe, 0xffffffff,
+	};
+	const unsigned ne = sizeof(edges) / sizeof(edges[0]);
+
+	for (unsigned f3 = 0; f3 < 4; f3++)
+		for (unsigned i = 0; i < ne * ne + 20000; i++) {
+			uint32_t a = i < ne * ne ? edges[i / ne] : operand();
+			uint32_t b = i < ne * ne ? edges[i % ne] : operand();
+			uint32_t exp = ref_mul(f3, a, b);
+
+			CHECK(exec1(enc_r(0x33, 3, f3, 1, 2, 0x01), a, b) ==
+			      EXC_NONE, "mul f3=%u", f3);
+			CHECK(hart.x[3] == exp,
+			      "mul f3=%u a=%08" PRIx32 " b=%08" PRIx32
+			      ": got %08" PRIx32 " expected %08" PRIx32,
+			      f3, a, b, hart.x[3], exp);
+		}
+}
+
 static void test_alu(void)
 {
 	static const struct { unsigned f3, f7; } rops[] = {
@@ -165,8 +204,9 @@ static void test_alu(void)
 		      f3, a, imm, hart.x[3], exp);
 	}
 
-	CHECK(exec1(enc_r(0x33, 3, 0, 1, 2, 0x01), 1, 2) == EXC_ILLEGAL,
-	      "M extension not yet implemented");
+	for (unsigned f3 = 4; f3 < 8; f3++)
+		CHECK(exec1(enc_r(0x33, 3, f3, 1, 2, 0x01), 1, 2) == EXC_ILLEGAL,
+		      "divide f3=%u not yet implemented", f3);
 	CHECK(exec1(enc_r(0x33, 3, 1, 1, 2, 0x20), 1, 2) == EXC_ILLEGAL,
 	      "funct7 0x20 with SLL");
 	CHECK(exec1(enc_i(0x13, 3, 1, 1, 0x400), 1, 0) == EXC_ILLEGAL,
@@ -445,6 +485,7 @@ int main(void)
 
 	test_bus();
 	test_alu();
+	test_mul();
 	test_upper();
 	test_jumps();
 	test_branches();
