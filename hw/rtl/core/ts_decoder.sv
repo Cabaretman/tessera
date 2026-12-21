@@ -7,8 +7,8 @@
 // consumers but are driven to the inert defaults below, so an illegal
 // instruction never writes a register or touches memory.
 //
-// The M extension (OP with funct7 == 0000001) is decoded as illegal
-// until the multiply/divide unit exists.
+// Of the M extension only the multiplies are decoded; DIV, DIVU, REM
+// and REMU are illegal until the divider exists.
 
 module ts_decoder
   import ts_pkg::*;
@@ -52,6 +52,7 @@ module ts_decoder
     ctrl_o.wb_sel   = WB_ALU;
     ctrl_o.br_op    = funct3;
     ctrl_o.mem_size = funct3;
+    ctrl_o.mul_op   = mul_op_e'(funct3[1:0]);
     ctrl_o.csr_op   = csr_op_e'(funct3[1:0]);
     ctrl_o.csr_addr = inst_i[31:20];
 
@@ -166,6 +167,10 @@ module ts_decoder
           {7'b0100000, 3'b101}: ctrl_o.alu_op = ALU_SRA;
           {7'b0000000, 3'b110}: ctrl_o.alu_op = ALU_OR;
           {7'b0000000, 3'b111}: ctrl_o.alu_op = ALU_AND;
+          {7'b0000001, 3'b000},
+          {7'b0000001, 3'b001},
+          {7'b0000001, 3'b010},
+          {7'b0000001, 3'b011}: ctrl_o.mul    = 1'b1;
           default:              ctrl_o.illegal = 1'b1;
         endcase
       end
@@ -218,6 +223,7 @@ module ts_decoder
       ctrl_o.jalr    = 1'b0;
       ctrl_o.mem_re  = 1'b0;
       ctrl_o.mem_we  = 1'b0;
+      ctrl_o.mul     = 1'b0;
       ctrl_o.csr     = 1'b0;
       ctrl_o.csr_re  = 1'b0;
       ctrl_o.csr_we  = 1'b0;

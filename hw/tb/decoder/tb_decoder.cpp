@@ -29,6 +29,7 @@ struct Exp {
   uint32_t wb = WB_ALU;
   bool branch = false, jal = false, jalr = false;
   bool mem_re = false, mem_we = false;
+  bool mul = false;
   bool csr = false, csr_re = false, csr_we = false;
   uint32_t csr_op = 0;
   bool fence = false, fence_i = false;
@@ -44,7 +45,7 @@ Exp gen(tb::Test &t) {
   const uint32_t rd = t.below(32), rs1 = t.below(32), rs2 = t.below(32);
   const uint32_t r = t.u32();
 
-  switch (t.below(13)) {
+  switch (t.below(14)) {
   case 0: // LUI
     e.what = "lui";
     e.inst = enc_u(OPC_LUI, rd, r);
@@ -157,6 +158,13 @@ Exp gen(tb::Test &t) {
     e.opb = OPB_RS2;
     break;
   }
+  case 13: // MUL, MULH, MULHSU, MULHU
+    e.what = "mul";
+    e.inst = enc_r(OPC_OP, rd, t.below(4), rs1, rs2, 0x01);
+    e.rd_we = rd != 0;
+    e.rs1_re = e.rs2_re = true;
+    e.mul = true;
+    break;
   case 9: // FENCE, arbitrary pred/succ/fm/rs1/rd
     e.what = "fence";
     e.inst = enc_i(OPC_MISC_MEM, rd, 0, rs1, r);
@@ -236,6 +244,9 @@ void check_exp(tb::Test &t, Vdut &dut, const Exp &e) {
   CK(mem_we_o, e.mem_we);
   if (e.mem_re || e.mem_we)
     CK(mem_size_o, bits(i, 14, 12));
+  CK(mul_o, e.mul);
+  if (e.mul)
+    CK(mul_op_o, bits(i, 13, 12));
   CK(csr_o, e.csr);
   if (e.csr) {
     CK(csr_op_o, e.csr_op);
@@ -252,8 +263,8 @@ void check_exp(tb::Test &t, Vdut &dut, const Exp &e) {
 #undef CK
 }
 
-// Independent legality predicate for RV32I + Zicsr + Zifencei with the
-// four fixed SYSTEM encodings above.
+// Independent legality predicate for RV32I + Zicsr + Zifencei, the
+// four fixed SYSTEM encodings above and the M-extension multiplies.
 bool ref_legal(uint32_t i) {
   const uint32_t opc = bits(i, 6, 0), f3 = bits(i, 14, 12),
                  f7 = bits(i, 31, 25);
@@ -281,6 +292,8 @@ bool ref_legal(uint32_t i) {
       return true;
     if (f7 == 0x20)
       return f3 == 0 || f3 == 5;
+    if (f7 == 0x01)
+      return f3 <= 3;
     return false;
   case OPC_MISC_MEM:
     return f3 <= 1;
@@ -296,7 +309,7 @@ bool ref_legal(uint32_t i) {
 
 bool any_effect(const Vdut &d) {
   return d.rs1_re_o || d.rs2_re_o || d.rd_we_o || d.branch_o || d.jal_o ||
-         d.jalr_o || d.mem_re_o || d.mem_we_o || d.csr_o || d.csr_re_o ||
+         d.jalr_o || d.mem_re_o || d.mem_we_o || d.mul_o || d.csr_o || d.csr_re_o ||
          d.csr_we_o || d.fence_o || d.fence_i_o || d.ecall_o || d.ebreak_o ||
          d.mret_o || d.wfi_o;
 }
