@@ -17,10 +17,11 @@
 //
 //  - EX takes rs1/rs2 from MEM or WB when an older instruction there
 //    writes them; WB to ID goes through the register file bypass.
-//  - Load data is only available in WB, so an instruction in ID that
-//    reads the destination of a load in EX stalls for one cycle. The
-//    instruction word is held in a skid register while ID stalls,
-//    because the port has already moved on to the next address.
+//  - Load data is only available in WB, and a multiply finishes at the
+//    end of MEM, so an instruction in ID that reads the destination of
+//    either in EX stalls for one cycle. The instruction word is held in
+//    a skid register while ID stalls, because the port has already
+//    moved on to the next address.
 //  - JAL redirects from ID (one bubble). Taken branches, JALR and
 //    FENCE.I redirect from EX and kill the instructions in IF and ID
 //    (two bubbles). Fetch is static not-taken.
@@ -155,10 +156,10 @@ module ts_core
   logic        ex_valid_q;
   ctrl_t       ex_ctrl_q;
 
-  // A load's data is not available for forwarding until WB. rd_we is
-  // never set for x0, so no x0 check is needed.
+  // Neither a load's data nor a product is available for forwarding
+  // until WB. rd_we is never set for x0, so no x0 check is needed.
   assign stall = id_valid_q && ex_valid_q &&
-                 ex_ctrl_q.mem_re && ex_ctrl_q.rd_we &&
+                 (ex_ctrl_q.mem_re || ex_ctrl_q.mul) && ex_ctrl_q.rd_we &&
                  ((id_ctrl.rs1_re && (id_ctrl.rs1 == ex_ctrl_q.rd)) ||
                   (id_ctrl.rs2_re && (id_ctrl.rs2 == ex_ctrl_q.rd)));
 
@@ -209,11 +210,12 @@ module ts_core
   logic [31:0] ex_pc4;
   logic [31:0] ex_result;
 
-  // MEM holds a final result unless it is a load. A load in MEM never
-  // has a dependent in EX because of the load-use stall, so the mem_re
-  // term only keeps a wrong value off the path if that ever changes.
-  // MEM is the younger producer, so it wins over WB.
-  assign fwd_mem_ok = mem_valid_q && mem_ctrl_q.rd_we && !mem_ctrl_q.mem_re;
+  // MEM holds a final result unless it is a load or a multiply. Neither
+  // has a dependent in EX because of the stall in ID, so excluding them
+  // only keeps a wrong value off the path if that ever changes. MEM is
+  // the younger producer, so it wins over WB.
+  assign fwd_mem_ok = mem_valid_q && mem_ctrl_q.rd_we &&
+                      !mem_ctrl_q.mem_re && !mem_ctrl_q.mul;
 
   always_comb begin
     if (fwd_mem_ok && (mem_ctrl_q.rd == ex_ctrl_q.rs1))
@@ -255,6 +257,17 @@ module ts_core
   );
 
   assign ex_pc4 = ex_pc_q + 32'd4;
+
+  // The multiplier takes its operands here and has the result in MEM.
+  logic [31:0] mem_mul;
+
+  ts_mul u_mul (
+    .clk_i    (clk_i),
+    .op_i     (ex_ctrl_q.mul_op),
+    .a_i      (ex_rs1),
+    .b_i      (ex_rs2),
+    .result_o (mem_mul)
+  );
 
   // The ALU computes branch and JALR targets.
   assign ex_redirect = ex_valid_q &&
@@ -346,7 +359,7 @@ module ts_core
     end else begin
       wb_valid_q  <= mem_valid_q;
       wb_ctrl_q   <= mem_ctrl_q;
-      wb_result_q <= mem_result_q;
+      wb_result_q <= mem_ctrl_q.mul ? mem_mul : mem_result_q;
       wb_pc_q      <= mem_pc_q;
       wb_inst_q    <= mem_inst_q;
       wb_next_pc_q <= mem_next_pc_q;
