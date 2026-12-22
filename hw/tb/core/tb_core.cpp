@@ -10,9 +10,9 @@
 //
 //  - directed programs with hand-computed register results: ALU
 //    operations, a loop on a backward branch, every load width;
-//  - hazard tests: each producer kind (ALU, LUI, load, JAL link, MUL)
-//    followed at distance 1 to 4 by each consumer kind (rs1, rs2, store
-//    data, branch operand, load address), and three back-to-back
+//  - hazard tests: each producer kind (ALU, LUI, load, JAL link, MUL,
+//    DIV) followed at distance 1 to 4 by each consumer kind (rs1, rs2,
+//    store data, branch operand, load address), and three back-to-back
 //    branches in every taken/not-taken combination;
 //  - random programs with no scheduling constraints, run on the core
 //    and on tsim's hart. Final registers and the data region must
@@ -383,10 +383,11 @@ void directed_loop(tb::Test &t, Harness &h) {
 // Hazards
 // ---------------------------------------------------------------------
 
-enum Producer { P_ALU, P_LUI, P_LOAD, P_JAL, P_MUL, P_NUM };
+enum Producer { P_ALU, P_LUI, P_LOAD, P_JAL, P_MUL, P_DIV, P_NUM };
 enum Consumer { C_RS1, C_RS2, C_STORE, C_BRANCH, C_LOAD_ADDR, C_NUM };
 
-const char *const kProducerName[] = {"alu", "lui", "load", "jal", "mul"};
+const char *const kProducerName[] = {"alu", "lui", "load", "jal", "mul",
+                                     "div"};
 const char *const kConsumerName[] = {"rs1", "rs2", "store", "branch",
                                      "load-addr"};
 
@@ -438,6 +439,14 @@ void hazard_case(tb::Test &t, Harness &h, Producer pk, Consumer ck, int gap) {
     p.li(9, v);
     p.nops(4);
     p.emit(enc_r(OPC_OP, 5, 0, 8, 9, 0x01));
+    break;
+  case P_DIV:
+    // x5 = x9 / x8 with x8 = 1, so x5 = x9, after a full-length divide.
+    v = (ck == C_LOAD_ADDR) ? addr_val : 0x6543210f;
+    p.li(8, 1);
+    p.li(9, v);
+    p.nops(4);
+    p.emit(enc_r(OPC_OP, 5, 5, 9, 8, 0x01)); // divu
     break;
   default: // P_JAL: link value is the address after the JAL
     if (ck == C_LOAD_ADDR)
@@ -594,8 +603,8 @@ void gen_random(tb::Test &t, Program &p, int n) {
       static const uint32_t f3f7[][2] = {
           {0, 0}, {0, 0x20}, {1, 0}, {2, 0}, {3, 0},    {4, 0},    {5, 0},
           {5, 0x20}, {6, 0}, {7, 0}, {0, 0x01}, {1, 0x01}, {2, 0x01},
-          {3, 0x01}};
-      const auto &f = f3f7[t.below(14)];
+          {3, 0x01}, {4, 0x01}, {5, 0x01}, {6, 0x01}, {7, 0x01}};
+      const auto &f = f3f7[t.below(18)];
       p.emit(enc_r(OPC_OP, rd, f[0], rs1, rs2, f[1]));
       break;
     }

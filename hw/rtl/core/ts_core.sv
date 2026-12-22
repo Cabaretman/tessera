@@ -22,6 +22,9 @@
 //    either in EX stalls for one cycle. The instruction word is held in
 //    a skid register while ID stalls, because the port has already
 //    moved on to the next address.
+//  - A divide holds EX until the divider finishes, 33 cycles for a
+//    normal divide and one for division by zero or signed overflow.
+//    IF and ID hold with it and bubbles enter MEM.
 //  - JAL redirects from ID (one bubble). Taken branches, JALR and
 //    FENCE.I redirect from EX and kill the instructions in IF and ID
 //    (two bubbles). Fetch is static not-taken.
@@ -75,6 +78,9 @@ module ts_core
 
   // Pipeline control, driven further down.
   logic        stall;        // load-use: hold IF and ID, bubble into EX
+  logic        ex_stall;     // divide busy: hold IF, ID and EX, bubble
+                             // into MEM
+  logic        hold;         // either: IF and ID do not advance
   logic        id_redirect;  // JAL in ID
   logic [31:0] id_target;
   logic        ex_redirect;  // taken branch, JALR or FENCE.I in EX
@@ -88,9 +94,12 @@ module ts_core
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)          pc_q <= BOOT_ADDR;
     else if (ex_redirect) pc_q <= ex_target;
+    else if (hold)        pc_q <= pc_q;
     else if (id_redirect) pc_q <= id_target;
-    else if (!stall)      pc_q <= pc_q + 32'd4;
+    else                  pc_q <= pc_q + 32'd4;
   end
+
+  assign hold = stall || ex_stall;
 
   assign imem_req_o  = 1'b1;
   assign imem_addr_o = pc_q;
@@ -112,8 +121,8 @@ module ts_core
       id_hold_q      <= 1'b0;
       id_hold_inst_q <= '0;
     end else begin
-      id_hold_q <= stall;
-      if (stall) begin
+      id_hold_q <= hold;
+      if (hold) begin
         id_hold_inst_q <= id_inst;
       end else begin
         id_valid_q <= !(ex_redirect || id_redirect);
@@ -183,7 +192,7 @@ module ts_core
       ex_ctrl_q  <= '0;
       ex_rs1_q   <= '0;
       ex_rs2_q   <= '0;
-    end else begin
+    end else if (!ex_stall) begin
       ex_valid_q <= id_valid_q && !stall && !ex_redirect;
       ex_pc_q    <= id_pc_q;
       ex_inst_q  <= id_inst;
@@ -258,6 +267,29 @@ module ts_core
 
   assign ex_pc4 = ex_pc_q + 32'd4;
 
+  // The divider samples its operands in the first cycle a divide spends
+  // in EX, while forwarding is still valid for it; later cycles of the
+  // stall see older instructions drain out of MEM and WB.
+  logic        div_busy;
+  logic        div_done;
+  logic [31:0] div_result;
+  logic        ex_div;
+
+  assign ex_div   = ex_valid_q && ex_ctrl_q.div;
+  assign ex_stall = ex_div && !div_done;
+
+  ts_div u_div (
+    .clk_i    (clk_i),
+    .rst_ni   (rst_ni),
+    .start_i  (ex_div && !div_busy),
+    .op_i     (ex_ctrl_q.div_op),
+    .a_i      (ex_rs1),
+    .b_i      (ex_rs2),
+    .busy_o   (div_busy),
+    .done_o   (div_done),
+    .result_o (div_result)
+  );
+
   // The multiplier takes its operands here and has the result in MEM.
   logic [31:0] mem_mul;
 
@@ -276,7 +308,8 @@ module ts_core
   assign ex_target   = ex_ctrl_q.fence_i ? ex_pc4 :
                        {ex_alu[31:1], ex_alu[0] & ~ex_ctrl_q.jalr};
 
-  assign ex_result = (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
+  assign ex_result = ex_ctrl_q.div                ? div_result :
+                     (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
 
   // Address of the next instruction in program order, for retirement.
   // JAL redirected from ID, but the ALU has its target here as well.
@@ -301,7 +334,7 @@ module ts_core
       mem_inst_q    <= '0;
       mem_next_pc_q <= '0;
     end else begin
-      mem_valid_q  <= ex_valid_q;
+      mem_valid_q  <= ex_valid_q && !ex_stall;
       mem_ctrl_q   <= ex_ctrl_q;
       mem_result_q <= ex_result;
       mem_rs2_q    <= ex_rs2;
