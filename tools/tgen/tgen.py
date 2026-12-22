@@ -15,8 +15,10 @@ Every program gets its own profile, drawn from the seed:
             distance is exercised
   weights   relative frequency of ALU, memory, branch and jump blocks
 
-Register-register ALU instructions include the M-extension multiplies
-unless --no-mul is given.
+Register-register ALU instructions include the M extension, multiplies
+and divides, unless --no-m is given. Divisors are whatever the
+registers hold, so division by zero and signed overflow come up from
+the edge values.
 
 Reserved registers: x28 loop counter, x30 address scratch, x31 base of
 the sandbox, a 2 KiB data region that every load and store stays in.
@@ -24,7 +26,7 @@ The one exception is self-modifying code: a store into the text
 segment, followed by FENCE.I, replaces a NOP with a random ADDI.
 
 Usage:
-  tgen.py [--seed N] [--length N] [--count N] [--no-mul]
+  tgen.py [--seed N] [--length N] [--count N] [--no-m]
           [-o FILE | --outdir DIR]
 
 With --count, programs p000.S, p001.S, ... are written to --outdir;
@@ -44,7 +46,7 @@ REG_BASE = 31
 FREE_REGS = [r for r in range(1, 32) if r not in (REG_LOOP, REG_TMP, REG_BASE)]
 
 RR_OPS = ["add", "sub", "sll", "slt", "sltu", "xor", "srl", "sra", "or", "and"]
-MUL_OPS = ["mul", "mulh", "mulhsu", "mulhu"]
+M_OPS = ["mul", "mulh", "mulhsu", "mulhu", "div", "divu", "rem", "remu"]
 IMM_OPS = ["addi", "slti", "sltiu", "xori", "ori", "andi"]
 SHIFT_IMM_OPS = ["slli", "srli", "srai"]
 LOADS = [("lb", 1), ("lbu", 1), ("lh", 2), ("lhu", 2), ("lw", 4)]
@@ -59,7 +61,7 @@ EDGES = [0, 1, 2, 31, 32, 0x7ff, 0x800, 0xfff, 0x7fffffff, 0x80000000,
 
 
 class Gen:
-    def __init__(self, seed, mul=True):
+    def __init__(self, seed, m_ext=True):
         self.rng = random.Random(seed)
         self.seed = seed
         self.out = []
@@ -78,7 +80,7 @@ class Gen:
             "misc": 1,
         }
         self.recent = []
-        self.mul = mul
+        self.m_ext = m_ext
 
     # -- helpers ---------------------------------------------------------
 
@@ -125,7 +127,7 @@ class Gen:
         rng = self.rng
         k = rng.randrange(10)
         if k < 5:
-            ops = RR_OPS + MUL_OPS if self.mul else RR_OPS
+            ops = RR_OPS + M_OPS if self.m_ext else RR_OPS
             op = rng.choice(ops)
             rs1, rs2 = self.src(), self.src()
             self.emit(f"{op}\tx{self.dest()}, x{rs1}, x{rs2}")
@@ -260,8 +262,8 @@ def main():
     ap.add_argument("--length", type=int, default=400,
                     help="approximate body length in instructions")
     ap.add_argument("--count", type=int, default=0)
-    ap.add_argument("--no-mul", action="store_true",
-                    help="leave out MUL/MULH/MULHSU/MULHU")
+    ap.add_argument("--no-m", action="store_true",
+                    help="leave out the M extension")
     ap.add_argument("-o", "--output")
     ap.add_argument("--outdir")
     args = ap.parse_args()
@@ -271,7 +273,7 @@ def main():
             ap.error("--count needs --outdir")
         os.makedirs(args.outdir, exist_ok=True)
         for i in range(args.count):
-            text = Gen((args.seed << 16) + i, not args.no_mul).program(
+            text = Gen((args.seed << 16) + i, not args.no_m).program(
                 args.length)
             path = os.path.join(args.outdir, f"p{i:03d}.S")
             # Leave an unchanged file alone so make does not rebuild it.
@@ -285,7 +287,7 @@ def main():
                 f.write(text)
         return 0
 
-    text = Gen(args.seed, not args.no_mul).program(args.length)
+    text = Gen(args.seed, not args.no_m).program(args.length)
     if args.output:
         with open(args.output, "w") as f:
             f.write(text)
