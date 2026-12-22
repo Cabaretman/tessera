@@ -6,10 +6,10 @@ boots its own kernel to a desktop, with programs built by my own
 assembler and C compiler. Everything runs in Verilator for now; no FPGA
 yet.
 
-What exists today is the start of the core: a five-stage RV32I pipeline
-with forwarding, a load-use stall, branch flushes and the M-extension
-multiplies, built from a decoder, ALU, multiplier, register file,
-immediate generator and branch unit. Each unit has a randomised
+What exists today is the start of the core: a five-stage RV32IM pipeline
+with forwarding, a load-use stall and branch flushes, built from a
+decoder, ALU, multiplier, divider, register file, immediate generator
+and branch unit. Each unit has a randomised
 testbench against a C++ model.
 
 The core is checked against tsim, a plain C simulator for RV32I. cosim
@@ -28,7 +28,8 @@ yours has another name.
 
     make lint
     make test
-    make test-core       # or alu, regfile, immgen, branch, decoder, mul, tsim,
+    make test-core       # or alu, regfile, immgen, branch, decoder, mul, div,
+                         # div8, tsim,
                          # isa, cosim, random
 
 tsim takes a statically linked rv32i ELF:

@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D008
-Next increment: D009 (divide)
+Last completed increment: D009
+Next increment: D010 (CSR file)
 
 ## Current state
 
@@ -11,8 +11,9 @@ load followed by a dependent instruction stalls one cycle, JAL
 redirects from ID with one bubble, and taken branches, JALR and FENCE.I
 redirect from EX with two. MUL, MULH, MULHSU and MULHU run on a
 two-stage multiplier across EX and MEM; a dependent instruction right
-behind one stalls a cycle, as after a load. The divides are still
-illegal. Code needs no scheduling. CSR and system
+behind one stalls a cycle, as after a load. DIV, DIVU, REM and REMU run
+on an iterative divider that holds EX for 33 cycles, or one for
+division by zero and signed overflow. Code needs no scheduling. CSR and system
 instructions are no-ops, and there are no traps or misalignment checks.
 Each completed instruction is reported once on the rvfi_* retirement
 port in WB.
@@ -35,12 +36,13 @@ fixed batch and a new one on every push.
 | branch       | hw/rtl/core/ts_branch.sv     | hw/tb/branch         |
 | decoder      | hw/rtl/core/ts_decoder.sv    | hw/tb/decoder        |
 | multiplier   | hw/rtl/core/ts_mul.sv        | hw/tb/mul            |
+| divider      | hw/rtl/core/ts_div.sv        | hw/tb/div (div, div8)|
 | core         | hw/rtl/core/ts_core.sv       | hw/tb/core           |
 
-Decoder coverage: RV32I, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI, and the
-M-extension multiplies. Divides and A encodings decode as illegal.
+Decoder coverage: RV32I, M, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. A
+encodings decode as illegal.
 
-tsim (sim/tsim): RV32I plus the multiplies, flat ROM + DRAM, system controller EXIT
+tsim (sim/tsim): RV32IM, flat ROM + DRAM, system controller EXIT
 register, ELF32 loader, --trace. Exceptions stop the run (exit status
 3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
 are no-ops.
@@ -53,6 +55,34 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-22 D009
+
+- ts_div: restoring radix-2 divider on operand magnitudes, one step
+  per cycle, signs applied at the end. Division by zero and signed
+  overflow load their defined results and finish in one cycle. A WIDTH
+  parameter exists for testing only.
+- Divider testbench built twice from one source: at 8 bits every
+  operand pair of every operation, at 32 bits boundary pairs and 100k
+  random divides. Both check the latency and that start is ignored
+  while busy. Unit test builds can now pass Verilator parameters and
+  share a C++ file.
+- Decoder: DIV/DIVU/REM/REMU set ctrl.div and ctrl.div_op; the whole M
+  extension now decodes.
+- tsim: the four divides, with the special cases handled before C's
+  undefined behaviour. Tested against shift-and-subtract division.
+- ts_core: a divide in EX starts the divider with the forwarded
+  operands and holds IF, ID and EX until it is done, with bubbles into
+  MEM. The result leaves EX like an ALU result and forwards from MEM.
+- sw/tests/rv32m: div, divu, rem, remu, including both special cases
+  and every sign combination. Core hazard matrix has DIVU as a
+  producer; core random programs and tgen include all four divides.
+- Checked: divider faults (remainder sign, divide-by-zero quotient,
+  restoring compare) fail the 8-bit sweep. Removing the MEM bubble,
+  letting fetch run on, or letting EX advance during the divide each
+  fail 4 of 46 ISA programs and all 200 random programs under cosim.
+  The core testbench misses the MEM bubble because it only compares
+  final state; the repeated retirements show up only in lockstep.
 
 ### 2026-12-21 D008
 
