@@ -127,6 +127,35 @@ static uint32_t mul(uint32_t f3, uint32_t a, uint32_t b)
 	}
 }
 
+/*
+ * DIV, DIVU, REM, REMU by funct3. Division by zero and the one signed
+ * overflow are defined by the specification and never trap; C leaves
+ * both undefined, so they are handled before the operators are used.
+ */
+static uint32_t divide(uint32_t f3, uint32_t a, uint32_t b)
+{
+	const bool overflow = a == 0x80000000u && b == 0xffffffffu;
+
+	switch (f3) {
+	case 4:
+		if (b == 0)
+			return 0xffffffffu;
+		if (overflow)
+			return a;
+		return (uint32_t)((int32_t)a / (int32_t)b);
+	case 5:
+		return b == 0 ? 0xffffffffu : a / b;
+	case 6:
+		if (b == 0)
+			return a;
+		if (overflow)
+			return 0;
+		return (uint32_t)((int32_t)a % (int32_t)b);
+	default:
+		return b == 0 ? a : a % b;
+	}
+}
+
 static bool branch_taken(uint32_t f3, uint32_t a, uint32_t b)
 {
 	switch (f3) {
@@ -260,11 +289,8 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 
 	case OPC_OP:
 		if (f7 == 0x01) {
-			/* M extension. The divides arrive with the divider. */
-			if (f3 > 3)
-				return raise(h, EXC_ILLEGAL, inst);
 			wb = true;
-			val = mul(f3, a, c);
+			val = f3 < 4 ? mul(f3, a, c) : divide(f3, a, c);
 			break;
 		}
 		if (f7 != 0 && !(f7 == 0x20 && (f3 == 0 || f3 == 5)))

@@ -167,6 +167,60 @@ static void test_mul(void)
 		}
 }
 
+/*
+ * Shift-and-subtract division on magnitudes, with the signs and the
+ * specification's special cases applied afterwards.
+ */
+static uint32_t ref_div(unsigned f3, uint32_t a, uint32_t b)
+{
+	const bool sgn = f3 == 4 || f3 == 6, rem = f3 >= 6;
+	const bool an = sgn && (a >> 31), bn = sgn && (b >> 31);
+	uint32_t ma = an ? 0u - a : a, mb = bn ? 0u - b : b;
+	uint64_t r = 0;
+	uint32_t q = 0;
+
+	if (b == 0)
+		return rem ? a : 0xffffffffu;
+	for (int i = 31; i >= 0; i--) {
+		r = (r << 1) | ((ma >> i) & 1);
+		q <<= 1;
+		if (r >= mb) {
+			r -= mb;
+			q |= 1;
+		}
+	}
+	/* The signed overflow case falls out of this with q = 2^31. */
+	if (rem)
+		return an ? 0u - (uint32_t)r : (uint32_t)r;
+	return (an != bn) ? 0u - q : q;
+}
+
+static void test_div(void)
+{
+	static const uint32_t edges[] = {
+		0, 1, 2, 3, 7, 0xffff, 0x10000, 0x7fffffff, 0x80000000,
+		0x80000001, 0xfffffffe, 0xffffffff,
+	};
+	const unsigned ne = sizeof(edges) / sizeof(edges[0]);
+
+	for (unsigned f3 = 4; f3 < 8; f3++)
+		for (unsigned i = 0; i < ne * ne + 20000; i++) {
+			uint32_t a = i < ne * ne ? edges[i / ne] : operand();
+			uint32_t b = i < ne * ne ? edges[i % ne] : operand();
+
+			/* Small divisors give long quotients. */
+			if (i >= ne * ne && (rnd() & 3) == 0)
+				b &= 0xff;
+			uint32_t exp = ref_div(f3, a, b);
+			CHECK(exec1(enc_r(0x33, 3, f3, 1, 2, 0x01), a, b) ==
+			      EXC_NONE, "div f3=%u", f3);
+			CHECK(hart.x[3] == exp,
+			      "div f3=%u a=%08" PRIx32 " b=%08" PRIx32
+			      ": got %08" PRIx32 " expected %08" PRIx32,
+			      f3, a, b, hart.x[3], exp);
+		}
+}
+
 static void test_alu(void)
 {
 	static const struct { unsigned f3, f7; } rops[] = {
@@ -204,9 +258,6 @@ static void test_alu(void)
 		      f3, a, imm, hart.x[3], exp);
 	}
 
-	for (unsigned f3 = 4; f3 < 8; f3++)
-		CHECK(exec1(enc_r(0x33, 3, f3, 1, 2, 0x01), 1, 2) == EXC_ILLEGAL,
-		      "divide f3=%u not yet implemented", f3);
 	CHECK(exec1(enc_r(0x33, 3, 1, 1, 2, 0x20), 1, 2) == EXC_ILLEGAL,
 	      "funct7 0x20 with SLL");
 	CHECK(exec1(enc_i(0x13, 3, 1, 1, 0x400), 1, 0) == EXC_ILLEGAL,
@@ -486,6 +537,7 @@ int main(void)
 	test_bus();
 	test_alu();
 	test_mul();
+	test_div();
 	test_upper();
 	test_jumps();
 	test_branches();
