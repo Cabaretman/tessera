@@ -102,6 +102,14 @@ package ts_pkg;
     MUL_HUU  = 2'b11   // high word, unsigned x unsigned
   } mul_op_e;
 
+  // Divide operation; funct3[1:0] of DIV/DIVU/REM/REMU.
+  typedef enum logic [1:0] {
+    DIV_DIV  = 2'b00,
+    DIV_DIVU = 2'b01,
+    DIV_REM  = 2'b10,
+    DIV_REMU = 2'b11
+  } div_op_e;
+
   // CSR access type; funct3[1:0] of the Zicsr encodings. funct3[2]
   // selects the immediate form and is carried separately.
   typedef enum logic [1:0] {
@@ -143,6 +151,8 @@ package ts_pkg;
     logic [2:0]  mem_size;
     logic        mul;
     mul_op_e     mul_op;
+    logic        div;
+    div_op_e     div_op;
     logic        csr;
     csr_op_e     csr_op;
     logic [11:0] csr_addr;
