@@ -9,6 +9,10 @@
 // Every instruction the core retires is matched against one tsim step.
 // The first difference stops the run with both records printed.
 //
+// The cycle counter and the timer are not architectural state tsim can
+// predict: a read of mcycle, cycle or time (or their high halves) takes
+// the core's value, which is then copied into tsim's register file.
+//
 // Exit status:
 //   0-255  value written to EXIT (low 8 bits), identical on both sides
 //   2      usage or load error
@@ -79,6 +83,18 @@ void print_record(FILE *f, const char *who, uint64_t n,
   std::fputc('\n', f);
 }
 
+// A CSR instruction reading one of the timing CSRs.
+bool reads_timing_csr(uint32_t inst) {
+  if ((inst & 0x7f) != 0x73 || ((inst >> 12) & 3) == 0)
+    return false;
+  switch (inst >> 20) {
+  case 0xb00: case 0xb80: case 0xc00: case 0xc80: case 0xc01: case 0xc81:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool same(const struct retire &a, const struct retire &b) {
   if (a.pc != b.pc || a.inst != b.inst || a.next_pc != b.next_pc ||
       a.rd != b.rd || a.mem != b.mem)
@@ -123,6 +139,10 @@ public:
     dut_.rst_ni = 0;
     dut_.imem_rdata_i = 0;
     dut_.dmem_rdata_i = 0;
+    dut_.mtime_i = 0;
+    dut_.irq_soft_i = 0;
+    dut_.irq_timer_i = 0;
+    dut_.irq_ext_i = 0;
     dut_.eval();
     for (int i = 0; i < 2; ++i)
       tick();
@@ -241,6 +261,11 @@ private:
                    exc_name(hart_.cause), hart_.pc, hart_.tval, retired_);
       print_record(stderr, "core", retired_, core);
       return kExitException;
+    }
+
+    if (reads_timing_csr(ref.inst) && ref.rd && ref.rd == core.rd) {
+      ref.rd_val = core.rd_val;
+      hart_.x[ref.rd] = core.rd_val;
     }
 
     if (trace_)

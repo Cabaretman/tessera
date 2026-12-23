@@ -33,8 +33,10 @@
 // reached the data port, which is sufficient while instruction and
 // data memory are the same array with no cache in between.
 //
-// CSR and system instructions decode but do nothing, illegal
-// instructions are ignored, and there are no traps.
+// CSR instructions access ts_csr from WB, so a dependent instruction
+// right behind one stalls a cycle as it does after a load. Other system
+// instructions do nothing yet, illegal instructions (including illegal
+// CSR accesses) are ignored, and there are no traps.
 //
 // Every instruction that completes appears once on the rvfi_* port in
 // WB, in program order, with what it did to the register file and
@@ -61,6 +63,13 @@ module ts_core
   output logic [31:0] dmem_addr_o,
   output logic [31:0] dmem_wdata_o,
   input  logic [31:0] dmem_rdata_i,
+
+  // Machine timer value for the time CSR, and interrupt lines as they
+  // appear in mip. Nothing acts on the interrupts yet.
+  input  logic [63:0] mtime_i,
+  input  logic        irq_soft_i,
+  input  logic        irq_timer_i,
+  input  logic        irq_ext_i,
 
   // Retirement port.
   output logic        rvfi_valid_o,
@@ -165,10 +174,12 @@ module ts_core
   logic        ex_valid_q;
   ctrl_t       ex_ctrl_q;
 
-  // Neither a load's data nor a product is available for forwarding
-  // until WB. rd_we is never set for x0, so no x0 check is needed.
+  // A load's data, a product and a CSR read value are not available for
+  // forwarding until WB. rd_we is never set for x0, so no x0 check is
+  // needed.
   assign stall = id_valid_q && ex_valid_q &&
-                 (ex_ctrl_q.mem_re || ex_ctrl_q.mul) && ex_ctrl_q.rd_we &&
+                 (ex_ctrl_q.mem_re || ex_ctrl_q.mul || ex_ctrl_q.csr) &&
+                 ex_ctrl_q.rd_we &&
                  ((id_ctrl.rs1_re && (id_ctrl.rs1 == ex_ctrl_q.rd)) ||
                   (id_ctrl.rs2_re && (id_ctrl.rs2 == ex_ctrl_q.rd)));
 
@@ -219,12 +230,13 @@ module ts_core
   logic [31:0] ex_pc4;
   logic [31:0] ex_result;
 
-  // MEM holds a final result unless it is a load or a multiply. Neither
-  // has a dependent in EX because of the stall in ID, so excluding them
-  // only keeps a wrong value off the path if that ever changes. MEM is
-  // the younger producer, so it wins over WB.
+  // MEM holds a final result unless it is a load, a multiply or a CSR
+  // access. None of these has a dependent in EX because of the stall in
+  // ID, so excluding them only keeps a wrong value off the path if that
+  // ever changes. MEM is the younger producer, so it wins over WB.
   assign fwd_mem_ok = mem_valid_q && mem_ctrl_q.rd_we &&
-                      !mem_ctrl_q.mem_re && !mem_ctrl_q.mul;
+                      !mem_ctrl_q.mem_re && !mem_ctrl_q.mul &&
+                      !mem_ctrl_q.csr;
 
   always_comb begin
     if (fwd_mem_ok && (mem_ctrl_q.rd == ex_ctrl_q.rs1))
@@ -308,7 +320,14 @@ module ts_core
   assign ex_target   = ex_ctrl_q.fence_i ? ex_pc4 :
                        {ex_alu[31:1], ex_alu[0] & ~ex_ctrl_q.jalr};
 
+  // A CSR instruction carries its write operand, rs1 or the immediate,
+  // down to WB in the result register.
+  logic [31:0] ex_csr_operand;
+
+  assign ex_csr_operand = ex_ctrl_q.rs1_re ? ex_rs1 : ex_ctrl_q.imm;
+
   assign ex_result = ex_ctrl_q.div                ? div_result :
+                     ex_ctrl_q.csr                ? ex_csr_operand :
                      (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
 
   // Address of the next instruction in program order, for retirement.
@@ -422,9 +441,32 @@ module ts_core
     endcase
   end
 
-  assign wb_we  = wb_valid_q && wb_ctrl_q.rd_we;
+  logic [31:0] csr_rdata;
+  logic        csr_illegal;
+
+  ts_csr u_csr (
+    .clk_i       (clk_i),
+    .rst_ni      (rst_ni),
+    .valid_i     (wb_valid_q && wb_ctrl_q.csr),
+    .addr_i      (wb_ctrl_q.csr_addr),
+    .op_i        (wb_ctrl_q.csr_op),
+    .we_i        (wb_ctrl_q.csr_we),
+    .operand_i   (wb_result_q),
+    .rdata_o     (csr_rdata),
+    .illegal_o   (csr_illegal),
+    .retire_i    (wb_valid_q),
+    .mtime_i     (mtime_i),
+    .irq_soft_i  (irq_soft_i),
+    .irq_timer_i (irq_timer_i),
+    .irq_ext_i   (irq_ext_i)
+  );
+
+  // An illegal CSR access writes nothing, rd included.
+  assign wb_we  = wb_valid_q && wb_ctrl_q.rd_we &&
+                  !(wb_ctrl_q.csr && csr_illegal);
   assign wb_rd  = wb_ctrl_q.rd;
-  assign wb_val = wb_ctrl_q.mem_re ? wb_load : wb_result_q;
+  assign wb_val = wb_ctrl_q.mem_re ? wb_load :
+                  wb_ctrl_q.csr    ? csr_rdata : wb_result_q;
 
   // ---------------------------------------------------------------------
   // Retirement

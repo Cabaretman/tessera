@@ -11,8 +11,8 @@
 //  - directed programs with hand-computed register results: ALU
 //    operations, a loop on a backward branch, every load width;
 //  - hazard tests: each producer kind (ALU, LUI, load, JAL link, MUL,
-//    DIV) followed at distance 1 to 4 by each consumer kind (rs1, rs2,
-//    store data, branch operand, load address), and three back-to-back
+//    DIV, CSR read) followed at distance 1 to 4 by each consumer kind
+//    (rs1, rs2, store data, branch operand, load address), and three back-to-back
 //    branches in every taken/not-taken combination;
 //  - random programs with no scheduling constraints, run on the core
 //    and on tsim's hart. Final registers and the data region must
@@ -140,6 +140,10 @@ public:
     dut_.rst_ni = 0;
     dut_.imem_rdata_i = 0;
     dut_.dmem_rdata_i = 0;
+    dut_.mtime_i = 0;
+    dut_.irq_soft_i = 0;
+    dut_.irq_timer_i = 0;
+    dut_.irq_ext_i = 0;
     dut_.eval();
     tick();
     tick();
@@ -383,11 +387,11 @@ void directed_loop(tb::Test &t, Harness &h) {
 // Hazards
 // ---------------------------------------------------------------------
 
-enum Producer { P_ALU, P_LUI, P_LOAD, P_JAL, P_MUL, P_DIV, P_NUM };
+enum Producer { P_ALU, P_LUI, P_LOAD, P_JAL, P_MUL, P_DIV, P_CSR, P_NUM };
 enum Consumer { C_RS1, C_RS2, C_STORE, C_BRANCH, C_LOAD_ADDR, C_NUM };
 
-const char *const kProducerName[] = {"alu", "lui", "load", "jal", "mul",
-                                     "div"};
+const char *const kProducerName[] = {"alu", "lui", "load", "jal",
+                                     "mul", "div", "csr"};
 const char *const kConsumerName[] = {"rs1", "rs2", "store", "branch",
                                      "load-addr"};
 
@@ -447,6 +451,14 @@ void hazard_case(tb::Test &t, Harness &h, Producer pk, Consumer ck, int gap) {
     p.li(9, v);
     p.nops(4);
     p.emit(enc_r(OPC_OP, 5, 5, 9, 8, 0x01)); // divu
+    break;
+  case P_CSR:
+    // x5 = mscratch, written well ahead.
+    v = (ck == C_LOAD_ADDR) ? addr_val : 0x5a5a1234;
+    p.li(9, v);
+    p.emit(enc_i(OPC_SYSTEM, 0, 1, 9, 0x340)); // csrrw x0, mscratch, x9
+    p.nops(4);
+    p.emit(enc_i(OPC_SYSTEM, 5, 2, 0, 0x340)); // csrrs x5, mscratch, x0
     break;
   default: // P_JAL: link value is the address after the JAL
     if (ck == C_LOAD_ADDR)
@@ -620,6 +632,12 @@ void gen_random(tb::Test &t, Program &p, int n) {
       break;
     }
     case 5:
+      if (t.below(3) == 0) {
+        // CSRRW/CSRRS/CSRRC or an immediate form on mscratch.
+        p.emit(enc_i(OPC_SYSTEM, rd, 1 + t.below(3) + (t.coin() ? 4 : 0),
+                     rs1, 0x340));
+        break;
+      }
       p.emit(t.coin() ? lui(rd, t.u32()) : enc_u(OPC_AUIPC, rd, t.u32()));
       break;
     case 6:
