@@ -20,7 +20,7 @@ TB_CFLAGS := -O1 -std=c++17 -I$(abspath $(TB_DIR)/common)
 #   TB_VFLAGS_<unit>                   extra Verilator flags (parameters)
 #   TB_CFLAGS_<unit>                   extra C++ flags
 #   TB_LIBS_<unit>                     extra objects to link
-TB_UNITS := alu regfile immgen branch decoder mul div div8 core
+TB_UNITS := alu regfile immgen branch decoder mul div div8 csr core
 
 TB_TOP_alu      := ts_alu
 TB_SRCS_alu     := $(CORE_PKG) $(RTL_DIR)/core/ts_alu.sv
@@ -45,6 +45,9 @@ TB_CPP_div8     := $(TB_DIR)/div/tb_div.cpp
 TB_VFLAGS_div8  := -GWIDTH=8
 TB_CFLAGS_div8  := -DDIV_WIDTH=8
 
+TB_TOP_csr      := ts_csr
+TB_SRCS_csr     := $(CORE_PKG) $(RTL_DIR)/core/ts_csr.sv
+
 TB_TOP_branch   := ts_branch
 TB_SRCS_branch  := $(CORE_PKG) $(RTL_DIR)/core/ts_branch.sv
 
@@ -63,7 +66,7 @@ TB_BINS := $(foreach u,$(TB_UNITS),$(BUILD)/tb/$(u)/Vdut)
 
 # Every core module that can stand alone as a top is linted on its own.
 LINT_TOPS := ts_alu ts_regfile ts_immgen ts_branch ts_decoder ts_mul ts_div \
-             ts_core
+             ts_csr ts_core
 
 lint:
 	@set -e; for top in $(LINT_TOPS); do \
