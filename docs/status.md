@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D009
-Next increment: D010 (CSR file)
+Last completed increment: D010
+Next increment: D011 (synchronous exceptions)
 
 ## Current state
 
@@ -13,7 +13,11 @@ redirect from EX with two. MUL, MULH, MULHSU and MULHU run on a
 two-stage multiplier across EX and MEM; a dependent instruction right
 behind one stalls a cycle, as after a load. DIV, DIVU, REM and REMU run
 on an iterative divider that holds EX for 33 cycles, or one for
-division by zero and signed overflow. Code needs no scheduling. CSR and system
+division by zero and signed overflow. CSR instructions read and write
+ts_csr from WB, so they stall a dependent instruction right behind them
+as a load does. Only M-mode exists, so the CSRs that come with S and U
+modes are absent. An illegal CSR access is ignored until D011 adds
+traps; tsim raises illegal instruction for it. Code needs no scheduling. CSR and system
 instructions are no-ops, and there are no traps or misalignment checks.
 Each completed instruction is reported once on the rvfi_* retirement
 port in WB.
@@ -37,12 +41,13 @@ fixed batch and a new one on every push.
 | decoder      | hw/rtl/core/ts_decoder.sv    | hw/tb/decoder        |
 | multiplier   | hw/rtl/core/ts_mul.sv        | hw/tb/mul            |
 | divider      | hw/rtl/core/ts_div.sv        | hw/tb/div (div, div8)|
+| CSR file     | hw/rtl/core/ts_csr.sv        | hw/tb/csr            |
 | core         | hw/rtl/core/ts_core.sv       | hw/tb/core           |
 
 Decoder coverage: RV32I, M, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. A
 encodings decode as illegal.
 
-tsim (sim/tsim): RV32IM, flat ROM + DRAM, system controller EXIT
+tsim (sim/tsim): RV32IM and the same machine-mode CSRs, flat ROM + DRAM, system controller EXIT
 register, ELF32 loader, --trace. Exceptions stop the run (exit status
 3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
 are no-ops.
@@ -55,6 +60,35 @@ ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
 only mean something once the pipeline exists.
 
 ## Log
+
+### 2026-12-23 D010
+
+- ts_csr: mstatus, misa, mie, mtvec, mstatush, mcountinhibit,
+  mscratch, mepc, mcause, mtval, mip, mcycle(h), minstret(h), the
+  read-only cycle, time and instret aliases, the identification
+  registers, and the performance counter and event blocks reading
+  zero. WARL fields as listed at the top of the file; writes to
+  read-only addresses and accesses to anything else are illegal.
+  Counter writes take effect after the writing instruction, and
+  mcountinhibit applies from the next cycle.
+- CSR unit testbench against a C++ model: 1M random accesses biased to
+  every implemented address and both sides of every existence
+  boundary, with random counter, timer and interrupt inputs.
+- ts_core: CSR instructions carry their operand to WB in the result
+  register and access ts_csr there, which keeps minstret exact. Read
+  data forwards from WB; the stall in ID covers a CSR read in EX. The
+  core gained mtime and interrupt-line inputs; harnesses tie them to
+  zero for now.
+- tsim: the same CSRs and rules, with mcycle counting instructions.
+  cosim takes the core's value for reads of mcycle, cycle and time.
+- sw/tests/zicsr: one program per CSR or CSR group, eight in all,
+  covering access semantics, WARL masks, read-zero registers, counter
+  writes and carries, and mcountinhibit. Core hazard matrix has a CSR
+  read as a producer; core random programs and tgen include CSR
+  accesses.
+- Checked: four ts_csr faults fail the unit test; dropping the CSR
+  stall or miscounting minstret fails ISA programs under cosim and
+  over half the random batch.
 
 ### 2026-12-22 D009
 
