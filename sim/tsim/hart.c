@@ -156,6 +156,123 @@ static uint32_t divide(uint32_t f3, uint32_t a, uint32_t b)
 	}
 }
 
+/* --- CSRs ----------------------------------------------------------- */
+
+#define CSR_MSTATUS	0x300
+#define CSR_MISA	0x301
+#define CSR_MIE		0x304
+#define CSR_MTVEC	0x305
+#define CSR_MSTATUSH	0x310
+#define CSR_MCOUNTINH	0x320
+#define CSR_MSCRATCH	0x340
+#define CSR_MEPC	0x341
+#define CSR_MCAUSE	0x342
+#define CSR_MTVAL	0x343
+#define CSR_MIP		0x344
+#define CSR_MCYCLE	0xb00
+#define CSR_MINSTRET	0xb02
+#define CSR_MCYCLEH	0xb80
+#define CSR_MINSTRETH	0xb82
+#define CSR_CYCLE	0xc00
+#define CSR_TIME	0xc01
+#define CSR_INSTRET	0xc02
+#define CSR_CYCLEH	0xc80
+#define CSR_TIMEH	0xc81
+#define CSR_INSTRETH	0xc82
+
+#define MISA_RV32IM	0x40001100u
+#define MIP_MASK	0x00000888u	/* MSI, MTI, MEI */
+
+/* Counters 3-31 that read zero: mhpmevent, mhpmcounter(h), hpmcounter(h). */
+static bool csr_zero_block(uint32_t a)
+{
+	uint32_t hi = a >> 5;
+
+	return (a & 31) >= 3 &&
+	       (hi == 0x19 || hi == 0x58 || hi == 0x5c || hi == 0x60 ||
+		hi == 0x64);
+}
+
+/* Returns false if the CSR does not exist. */
+static bool csr_read(const struct hart *h, uint32_t a, uint32_t *v)
+{
+	const struct csrs *c = &h->csr;
+
+	switch (a) {
+	case CSR_MSTATUS:
+		*v = (uint32_t)c->mie << 3 | (uint32_t)c->mpie << 7 | 0x1800u;
+		return true;
+	case CSR_MISA:		*v = MISA_RV32IM; return true;
+	case CSR_MIE:		*v = c->mie_reg; return true;
+	case CSR_MTVEC:		*v = c->mtvec; return true;
+	case CSR_MSTATUSH:	*v = 0; return true;
+	case CSR_MCOUNTINH:	*v = c->mcountinhibit; return true;
+	case CSR_MSCRATCH:	*v = c->mscratch; return true;
+	case CSR_MEPC:		*v = c->mepc; return true;
+	case CSR_MCAUSE:	*v = c->mcause; return true;
+	case CSR_MTVAL:		*v = c->mtval; return true;
+	case CSR_MIP:		*v = h->mip & MIP_MASK; return true;
+	case CSR_MCYCLE:
+	case CSR_CYCLE:		*v = (uint32_t)c->mcycle; return true;
+	case CSR_MCYCLEH:
+	case CSR_CYCLEH:	*v = (uint32_t)(c->mcycle >> 32); return true;
+	case CSR_MINSTRET:
+	case CSR_INSTRET:	*v = (uint32_t)c->minstret; return true;
+	case CSR_MINSTRETH:
+	case CSR_INSTRETH:	*v = (uint32_t)(c->minstret >> 32); return true;
+	case CSR_TIME:		*v = (uint32_t)h->mtime; return true;
+	case CSR_TIMEH:		*v = (uint32_t)(h->mtime >> 32); return true;
+	case 0xf11: case 0xf12: case 0xf13: case 0xf14: case 0xf15:
+		*v = 0;
+		return true;
+	default:
+		*v = 0;
+		return csr_zero_block(a);
+	}
+}
+
+/*
+ * Apply a write that has already been checked. Sets *counter to 1 or 2
+ * if mcycle or minstret was written, so that the caller skips its
+ * increment for this instruction.
+ */
+static void csr_write(struct hart *h, uint32_t a, uint32_t v, int *counter)
+{
+	struct csrs *c = &h->csr;
+
+	switch (a) {
+	case CSR_MSTATUS:
+		c->mie = (v >> 3) & 1;
+		c->mpie = (v >> 7) & 1;
+		break;
+	case CSR_MIE:		c->mie_reg = v & MIP_MASK; break;
+	case CSR_MTVEC:		c->mtvec = v & ~2u; break;
+	case CSR_MCOUNTINH:	c->mcountinhibit = v & 5u; break;
+	case CSR_MSCRATCH:	c->mscratch = v; break;
+	case CSR_MEPC:		c->mepc = v & ~3u; break;
+	case CSR_MCAUSE:	c->mcause = v; break;
+	case CSR_MTVAL:		c->mtval = v; break;
+	case CSR_MCYCLE:
+		c->mcycle = (c->mcycle & ~0xffffffffull) | v;
+		*counter = 1;
+		break;
+	case CSR_MCYCLEH:
+		c->mcycle = (c->mcycle & 0xffffffffull) | (uint64_t)v << 32;
+		*counter = 1;
+		break;
+	case CSR_MINSTRET:
+		c->minstret = (c->minstret & ~0xffffffffull) | v;
+		*counter = 2;
+		break;
+	case CSR_MINSTRETH:
+		c->minstret = (c->minstret & 0xffffffffull) | (uint64_t)v << 32;
+		*counter = 2;
+		break;
+	default:
+		break;	/* read-only fields, or a CSR that reads zero */
+	}
+}
+
 static bool branch_taken(uint32_t f3, uint32_t a, uint32_t b)
 {
 	switch (f3) {
@@ -171,6 +288,8 @@ static bool branch_taken(uint32_t f3, uint32_t a, uint32_t b)
 int hart_step(struct hart *h, struct bus *b, struct retire *r)
 {
 	const uint32_t pc = h->pc;
+	const uint32_t inhibit = h->csr.mcountinhibit;
+	int counter_written = 0;
 	uint32_t inst;
 
 	h->cause = EXC_NONE;
@@ -305,13 +424,34 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 			return raise(h, EXC_ILLEGAL, inst);
 		break;
 
-	case OPC_SYSTEM:
+	case OPC_SYSTEM: {
+		const uint32_t op = f3 & 3, src = bits(inst, 19, 15);
+		const uint32_t operand = (f3 & 4) ? src : a;
+		const uint32_t addr = bits(inst, 31, 20);
+		bool we;
+		uint32_t old;
+
 		if (inst == INST_ECALL)
 			return raise(h, EXC_ECALL_M, 0);
 		if (inst == INST_EBREAK)
 			return raise(h, EXC_BREAKPOINT, pc);
-		/* CSRs, MRET and WFI arrive with the privileged model. */
-		return raise(h, EXC_ILLEGAL, inst);
+		/* MRET and WFI arrive with traps and interrupts. */
+		if (op == 0)
+			return raise(h, EXC_ILLEGAL, inst);
+
+		/* CSRRS/CSRRC with x0 or a zero immediate do not write. */
+		we = op == 1 || src != 0;
+		if (!csr_read(h, addr, &old) || (we && (addr >> 10) == 3))
+			return raise(h, EXC_ILLEGAL, inst);
+		if (we)
+			csr_write(h, addr,
+				  op == 1 ? operand :
+				  op == 2 ? (old | operand) : (old & ~operand),
+				  &counter_written);
+		wb = true;
+		val = old;
+		break;
+	}
 
 	default:
 		return raise(h, EXC_ILLEGAL, inst);
@@ -327,5 +467,14 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	r->next_pc = next;
 	h->pc = next;
 	h->instret++;
+
+	/*
+	 * Counters advance after the instruction, by mcountinhibit as it was
+	 * before it, and not at all if the instruction wrote them.
+	 */
+	if (counter_written != 1 && !(inhibit & 1))
+		h->csr.mcycle++;
+	if (counter_written != 2 && !(inhibit & 4))
+		h->csr.minstret++;
 	return EXC_NONE;
 }

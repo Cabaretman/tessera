@@ -401,6 +401,125 @@ static void test_system(void)
 	      hart.tval == 0x20000000, "fetch from unmapped");
 }
 
+static uint32_t enc_csr(unsigned f3, unsigned rd, unsigned rs1, uint32_t addr)
+{
+	return addr << 20 | rs1 << 15 | f3 << 12 | rd << 7 | 0x73;
+}
+
+/* Run one CSR instruction on the current hart state, x1 as rs1, into x3. */
+static int csr1(unsigned f3, unsigned rs1, uint32_t addr, uint32_t x1)
+{
+	hart.pc = DRAM_BASE;
+	hart.x[1] = x1;
+	hart.x[3] = 0xdeadbeef;
+	wr32(DRAM_BASE, enc_csr(f3, 3, rs1, addr));
+	return hart_step(&hart, &bus, &ret);
+}
+
+static uint32_t csr_get(uint32_t addr)
+{
+	if (csr1(2, 0, addr, 0) != EXC_NONE)	/* csrrs x3, addr, x0 */
+		return 0xbad0bad0u;
+	return hart.x[3];
+}
+
+static void test_csr(void)
+{
+	static const struct { uint32_t addr, reset; } regs[] = {
+		{0x300, 0x00001800}, {0x301, 0x40001100}, {0x304, 0},
+		{0x305, 0}, {0x310, 0}, {0x320, 0}, {0x340, 0}, {0x341, 0},
+		{0x342, 0}, {0x343, 0}, {0x344, 0}, {0xf11, 0}, {0xf12, 0},
+		{0xf13, 0}, {0xf14, 0}, {0xf15, 0}, {0x323, 0}, {0x33f, 0},
+		{0xb03, 0}, {0xb9f, 0}, {0xc03, 0}, {0xc9f, 0},
+	};
+	static const uint32_t absent[] = {
+		0x302, 0x303, 0x306, 0x311, 0x321, 0x322, 0x345, 0x100, 0x180,
+		0x7b0, 0xb01, 0xb81, 0xba0, 0xc20, 0xf10, 0xf16, 0x000, 0xfff,
+	};
+
+	hart_reset(&hart, DRAM_BASE);
+	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++)
+		CHECK(csr_get(regs[i].addr) == regs[i].reset,
+		      "csr %03" PRIx32 " reset value", regs[i].addr);
+	for (unsigned i = 0; i < sizeof(absent) / sizeof(absent[0]); i++) {
+		CHECK(csr1(2, 0, absent[i], 0) == EXC_ILLEGAL,
+		      "csr %03" PRIx32 " does not exist", absent[i]);
+		CHECK(hart.x[3] == 0xdeadbeef, "illegal access wrote rd");
+	}
+
+	/* Read/write semantics on mscratch, register and immediate forms. */
+	CHECK(csr1(1, 1, 0x340, 0xf0f0f0f0) == EXC_NONE && hart.x[3] == 0 &&
+	      csr_get(0x340) == 0xf0f0f0f0, "csrrw");
+	CHECK(csr1(2, 1, 0x340, 0x0000ffff) == EXC_NONE &&
+	      hart.x[3] == 0xf0f0f0f0 && csr_get(0x340) == 0xf0f0ffff,
+	      "csrrs");
+	CHECK(csr1(3, 1, 0x340, 0xff00ff00) == EXC_NONE &&
+	      csr_get(0x340) == 0x00f000ff, "csrrc");
+	CHECK(csr1(5, 0x15, 0x340, 0) == EXC_NONE && hart.x[3] == 0x00f000ff &&
+	      csr_get(0x340) == 0x15, "csrrwi");
+	CHECK(csr1(6, 0x0a, 0x340, 0) == EXC_NONE && csr_get(0x340) == 0x1f,
+	      "csrrsi");
+	CHECK(csr1(7, 0x03, 0x340, 0) == EXC_NONE && csr_get(0x340) == 0x1c,
+	      "csrrci");
+
+	/* Read-only CSRs: a read is fine, any write is illegal. */
+	CHECK(csr1(2, 0, 0xf14, 0) == EXC_NONE, "csrrs x0 on mhartid");
+	CHECK(csr1(7, 0, 0xc00, 0) == EXC_NONE, "csrrci 0 on cycle");
+	CHECK(csr1(1, 1, 0xf14, 0) == EXC_ILLEGAL, "csrrw on mhartid");
+	CHECK(csr1(2, 1, 0xc02, 1) == EXC_ILLEGAL, "csrrs on instret");
+	CHECK(csr1(5, 0, 0xc01, 0) == EXC_ILLEGAL, "csrrwi 0 on time");
+
+	/* WARL fields. */
+	csr1(1, 1, 0x300, 0xffffffff);
+	CHECK(csr_get(0x300) == 0x00001888, "mstatus WARL");
+	csr1(1, 1, 0x301, 0);
+	CHECK(csr_get(0x301) == 0x40001100, "misa ignores writes");
+	csr1(1, 1, 0x304, 0xffffffff);
+	CHECK(csr_get(0x304) == 0x00000888, "mie WARL");
+	csr1(1, 1, 0x305, 0x80000103);
+	CHECK(csr_get(0x305) == 0x80000101, "mtvec MODE[1] reads 0");
+	csr1(1, 1, 0x341, 0x12345677);
+	CHECK(csr_get(0x341) == 0x12345674, "mepc[1:0] read 0");
+	csr1(1, 1, 0x342, 0x8000001f);
+	CHECK(csr_get(0x342) == 0x8000001f, "mcause");
+	csr1(1, 1, 0x344, 0xffffffff);
+	CHECK(csr_get(0x344) == 0, "mip ignores writes");
+	hart.mip = 0xffffffff;
+	CHECK(csr_get(0x344) == 0x888, "mip shows the interrupt lines");
+	hart.mip = 0;
+	csr1(1, 1, 0xb03, 0xffffffff);
+	CHECK(csr_get(0xb03) == 0, "mhpmcounter3 reads zero");
+
+	/*
+	 * Counters. Each csr_get is one instruction, so minstret goes up by
+	 * one between consecutive reads; a write takes effect with no
+	 * increment for the writing instruction.
+	 */
+	hart_reset(&hart, DRAM_BASE);
+	CHECK(csr_get(0xb02) == 0 && csr_get(0xb02) == 1 &&
+	      csr_get(0xc02) == 2, "minstret counts instructions");
+	csr1(1, 1, 0xb02, 0xffffffff);
+	CHECK(csr_get(0xb02) == 0xffffffff, "minstret write");
+	CHECK(csr_get(0xb02) == 0 && csr_get(0xb82) == 1,
+	      "minstret carries into minstreth");
+	csr1(1, 1, 0xb80, 7);
+	CHECK(csr_get(0xb80) == 7 && csr_get(0xc80) == 7, "mcycleh write");
+	csr1(5, 5, 0x320, 0);		/* inhibit CY and IR */
+	uint32_t c0 = csr_get(0xb00), i0 = csr_get(0xb02);
+	CHECK(csr_get(0xb00) == c0 && csr_get(0xb02) == i0,
+	      "mcountinhibit stops both counters");
+	csr1(5, 0, 0x320, 0);
+	CHECK(csr_get(0xb02) == i0, "inhibit applies to the writing instruction");
+	CHECK(csr_get(0xb02) == i0 + 1, "counting resumes");
+
+	hart.mtime = 0x123456789abcdef0ull;
+	CHECK(csr_get(0xc01) == 0x9abcdef0 && csr_get(0xc81) == 0x12345678,
+	      "time and timeh");
+
+	CHECK(exec1(enc_csr(0, 3, 0, 0x340), 0, 0) == EXC_ILLEGAL,
+	      "funct3 0 with a CSR address");
+}
+
 /* Sum 1..100 in a loop and report the result through syscon. */
 static void test_program(void)
 {
@@ -543,6 +662,7 @@ int main(void)
 	test_branches();
 	test_mem();
 	test_system();
+	test_csr();
 	test_program();
 	test_elf();
 

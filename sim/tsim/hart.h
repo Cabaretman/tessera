@@ -45,12 +45,28 @@ struct retire {
 	uint32_t mem_val;	/* value loaded (before extension) or stored */
 };
 
+/*
+ * Machine-mode CSRs, with the same set and the same WARL behaviour as
+ * the RTL (see ts_csr.sv). mcycle counts one per instruction here.
+ */
+struct csrs {
+	bool mie, mpie;		/* mstatus */
+	uint32_t mie_reg;	/* mie */
+	uint32_t mtvec;
+	uint32_t mcountinhibit;
+	uint32_t mscratch, mepc, mcause, mtval;
+	uint64_t mcycle, minstret;
+};
+
 struct hart {
 	uint32_t x[32];
 	uint32_t pc;
-	uint64_t instret;
+	uint64_t instret;	/* instructions executed; not minstret */
 	int cause;		/* last exception, EXC_NONE if none */
 	uint32_t tval;
+	struct csrs csr;
+	uint64_t mtime;		/* source of the time CSR */
+	uint32_t mip;		/* pending interrupts as seen in mip */
 };
 
 void hart_reset(struct hart *h, uint32_t pc);
