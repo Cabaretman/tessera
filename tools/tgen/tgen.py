@@ -13,7 +13,8 @@ Every program gets its own profile, drawn from the seed:
   recent    probability that a source register is one of the last
             few destinations, which sets how often each forwarding
             distance is exercised
-  weights   relative frequency of ALU, memory, branch and jump blocks
+  weights   relative frequency of ALU, memory, branch, jump, loop and
+            CSR blocks
 
 Register-register ALU instructions include the M extension, multiplies
 and divides, unless --no-m is given. Divisors are whatever the
@@ -53,6 +54,14 @@ LOADS = [("lb", 1), ("lbu", 1), ("lh", 2), ("lhu", 2), ("lw", 4)]
 STORES = [("sb", 1), ("sh", 2), ("sw", 4)]
 BRANCHES = ["beq", "bne", "blt", "bge", "bltu", "bgeu"]
 
+# CSRs that random code may read and write freely: no traps or
+# interrupts are enabled, so none of these changes control flow.
+CSR_RW = ["mscratch", "mepc", "mcause", "mtval", "mtvec", "mie", "mstatus",
+          "minstret", "mcountinhibit"]
+# Read-only, or read and compared through cosim's handling of timing
+# CSRs.
+CSR_RO = ["misa", "mhartid", "mip", "instret", "cycle", "mcycle", "time"]
+
 # Values biased to edges: uniform words rarely hit overflow or sign
 # boundaries.
 EDGES = [0, 1, 2, 31, 32, 0x7ff, 0x800, 0xfff, 0x7fffffff, 0x80000000,
@@ -77,6 +86,7 @@ class Gen:
             "branch": rng.randint(0, 4),
             "jump": rng.randint(0, 2),
             "loop": rng.randint(0, 2),
+            "csr": rng.randint(0, 2),
             "misc": 1,
         }
         self.recent = []
@@ -212,6 +222,19 @@ class Gen:
         self.emit("fence.i")
         self.out.append(f"{slot}:")
         self.emit("nop")
+
+    def csr(self):
+        rng = self.rng
+        if rng.randrange(4) == 0:
+            self.emit(f"csrr\tx{self.dest()}, {rng.choice(CSR_RO)}")
+            return
+        name = rng.choice(CSR_RW)
+        op = rng.choice(["csrrw", "csrrs", "csrrc"])
+        if rng.randrange(2):
+            self.emit(f"{op}i\tx{self.dest()}, {name}, {rng.randrange(32)}")
+        else:
+            src = self.src()
+            self.emit(f"{op}\tx{self.dest()}, {name}, x{src}")
 
     def misc(self):
         k = self.rng.randrange(5)
