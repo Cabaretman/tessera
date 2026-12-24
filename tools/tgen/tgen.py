@@ -13,13 +13,20 @@ Every program gets its own profile, drawn from the seed:
   recent    probability that a source register is one of the last
             few destinations, which sets how often each forwarding
             distance is exercised
-  weights   relative frequency of ALU, memory, branch, jump, loop and
-            CSR blocks
+  weights   relative frequency of ALU, memory, branch, jump, loop, CSR
+            and trap blocks
 
 Register-register ALU instructions include the M extension, multiplies
 and divides, unless --no-m is given. Divisors are whatever the
 registers hold, so division by zero and signed overflow come up from
 the edge values.
+
+Trap blocks raise every synchronous exception the core implements:
+ECALL, EBREAK, illegal encodings with random fields, illegal CSR
+accesses, misaligned loads and stores, jumps and taken branches to a
+misaligned target. They also return through MRET from a random mepc.
+The handler reads mcause, mtval, mstatus and mepc into x30, so cosim
+compares all four, and resumes after the trapping instruction.
 
 Reserved registers: x28 loop counter, x30 address scratch, x31 base of
 the sandbox, a 2 KiB data region that every load and store stays in.
@@ -54,13 +61,18 @@ LOADS = [("lb", 1), ("lbu", 1), ("lh", 2), ("lhu", 2), ("lw", 4)]
 STORES = [("sb", 1), ("sh", 2), ("sw", 4)]
 BRANCHES = ["beq", "bne", "blt", "bge", "bltu", "bgeu"]
 
-# CSRs that random code may read and write freely: no traps or
-# interrupts are enabled, so none of these changes control flow.
-CSR_RW = ["mscratch", "mepc", "mcause", "mtval", "mtvec", "mie", "mstatus",
+# CSRs that random code may read and write freely. None of them
+# changes control flow while there are no interrupts: the trap CSRs are
+# rewritten on every trap. mtvec stays pointed at the handler.
+CSR_RW = ["mscratch", "mepc", "mcause", "mtval", "mie", "mstatus",
           "minstret", "mcountinhibit"]
-# Read-only, or read and compared through cosim's handling of timing
-# CSRs.
-CSR_RO = ["misa", "mhartid", "mip", "instret", "cycle", "mcycle", "time"]
+# Only read; the timing CSRs are compared through cosim's handling.
+CSR_RO = ["misa", "mhartid", "mip", "mtvec", "instret", "cycle", "mcycle",
+          "time"]
+
+# Addresses in the CSR space with nothing behind them.
+CSR_ABSENT = [0x7c0, 0x302, 0x303, 0x306, 0x34a, 0x100, 0x180, 0xf10,
+              0xf16, 0xb01, 0xc20, 0xfff]
 
 # Values biased to edges: uniform words rarely hit overflow or sign
 # boundaries.
@@ -87,6 +99,7 @@ class Gen:
             "jump": rng.randint(0, 2),
             "loop": rng.randint(0, 2),
             "csr": rng.randint(0, 2),
+            "trap": rng.randint(0, 2),
             "misc": 1,
         }
         self.recent = []
@@ -236,6 +249,100 @@ class Gen:
             src = self.src()
             self.emit(f"{op}\tx{self.dest()}, {name}, x{src}")
 
+    def illegal_word(self):
+        """An encoding that is reserved in RV32IM_Zicsr_Zifencei, with
+        every field the reservation does not fix drawn at random."""
+        rng = self.rng
+        r = rng.getrandbits(32)
+        k = rng.randrange(9)
+        if k == 0:
+            return rng.choice([0x00000000, 0xffffffff])
+        if k == 1:                      # 16-bit encodings
+            return r & ~3 | rng.randrange(3)
+        if k == 2:                      # custom-0..3
+            return r & ~0x7f | rng.choice([0x0b, 0x2b, 0x5b, 0x7b])
+        if k == 3:                      # OP with an unused funct7
+            f7 = rng.choice([0x02, 0x10, 0x21, 0x40, 0x7f])
+            return r & 0x01fff000 | f7 << 25 | rng.randrange(32) << 7 | 0x33
+        if k == 4:                      # LOAD funct3 3, 6, 7
+            f3 = rng.choice([3, 6, 7])
+            return r & ~0x707f | f3 << 12 | 0x03
+        if k == 5:                      # STORE funct3 3-7
+            return r & ~0x707f | rng.randint(3, 7) << 12 | 0x23
+        if k == 6:                      # BRANCH funct3 2, 3
+            return r & ~0x707f | rng.choice([2, 3]) << 12 | 0x63
+        if k == 7:                      # SYSTEM funct3 4
+            return r & ~0x707f | 4 << 12 | 0x73
+        # SYSTEM funct3 0 that is not ECALL, EBREAK, MRET or WFI
+        while True:
+            w = r & ~0x707f | 0x73
+            if w not in (0x00000073, 0x00100073, 0x30200073, 0x10500073):
+                return w
+            r = rng.getrandbits(32)
+
+    def trap(self):
+        rng = self.rng
+        k = rng.randrange(10)
+        if k == 0:
+            self.emit(rng.choice(["ecall", "ebreak"]))
+        elif k in (1, 2):
+            self.emit(f".word	0x{self.illegal_word():08x}")
+        elif k == 3:
+            addr = rng.choice(CSR_ABSENT)
+            self.emit(f"csrrs	x{self.dest()}, 0x{addr:03x}, x{self.src()}")
+        elif k == 4:
+            # A write to a read-only CSR. rs1 is never x0, so it writes.
+            name = rng.choice(["cycle", "time", "instret", "mhartid",
+                               "mvendorid"])
+            op = rng.choice(["csrrw", "csrrs", "csrrc"])
+            self.emit(f"li	x{REG_TMP}, {rng.randint(1, 31)}")
+            self.emit(f"{op}	x{self.dest()}, {name}, x{REG_TMP}")
+        elif k in (5, 6):
+            # Misaligned load or store: the address is base + an offset
+            # that is not a multiple of the size.
+            store = k == 6
+            name, size = rng.choice(STORES[1:] if store else LOADS[2:])
+            off = rng.randrange(0, SANDBOX_SIZE - 8, size) + \
+                rng.randrange(1, size)
+            self.emit(f"addi	x{REG_TMP}, x{REG_BASE}, {off}")
+            if store:
+                self.emit(f"{name}	x{self.src()}, 0(x{REG_TMP})")
+            else:
+                self.emit(f"{name}	x{self.dest()}, 0(x{REG_TMP})")
+        elif k == 7:
+            # JALR, JAL or a branch to pc + 6 or pc - 2. The branch may
+            # not be taken, in which case nothing happens.
+            j = rng.randrange(3)
+            if j == 0:
+                target = self.new_label()
+                self.emit(f"la	x{REG_TMP}, {target}")
+                self.emit(f"jalr	x{self.dest()}, {rng.choice([2, 3])}"
+                          f"(x{REG_TMP})")
+                self.out.append(f"{target}:")
+            elif j == 1:
+                off = rng.choice([6, -2])
+                imm = off & 0x1fffff
+                word = ((imm >> 20) & 1) << 31 | ((imm >> 1) & 0x3ff) << 21 | \
+                    ((imm >> 11) & 1) << 20 | ((imm >> 12) & 0xff) << 12 | \
+                    self.dest() << 7 | 0x6f
+                self.emit(f".word	0x{word:08x}")
+            else:
+                off = rng.choice([6, -2])
+                imm = off & 0x1fff
+                f3 = rng.choice([0, 1, 4, 5, 6, 7])
+                word = ((imm >> 12) & 1) << 31 | ((imm >> 5) & 0x3f) << 25 | \
+                    self.src() << 20 | self.src() << 15 | f3 << 12 | \
+                    ((imm >> 1) & 0xf) << 8 | ((imm >> 11) & 1) << 7 | 0x63
+                self.emit(f".word	0x{word:08x}")
+        else:
+            # MRET to a label past an instruction that must not run.
+            target = self.new_label()
+            self.emit(f"la	x{REG_TMP}, {target}")
+            self.emit(f"csrw	mepc, x{REG_TMP}")
+            self.emit("mret")
+            self.emit(f"li	x{self.dest()}, 0x{self.value():08x}")
+            self.out.append(f"{target}:")
+
     def misc(self):
         k = self.rng.randrange(5)
         if k == 0:
@@ -260,6 +367,8 @@ class Gen:
         self.out.append("\t.globl\ttest_entry")
         self.out.append("test_entry:")
         self.emit(f"la\tx{REG_BASE}, sandbox")
+        self.emit(f"la\tx{REG_TMP}, tgen_trap")
+        self.emit(f"csrw\tmtvec, x{REG_TMP}")
         for r in FREE_REGS:
             self.emit(f"li\tx{r}, 0x{self.value():08x}")
 
@@ -270,6 +379,14 @@ class Gen:
             getattr(self, rng.choices(kinds, weights=w)[0])()
 
         self.emit("j\ttest_pass")
+        self.out.append("")
+        self.emit(".balign\t4")
+        self.out.append("tgen_trap:")
+        for name in ("mcause", "mtval", "mstatus", "mepc"):
+            self.emit(f"csrr\tx{REG_TMP}, {name}")
+        self.emit(f"addi\tx{REG_TMP}, x{REG_TMP}, 4")
+        self.emit(f"csrw\tmepc, x{REG_TMP}")
+        self.emit("mret")
         self.out.append("")
         self.out.append("\t.data")
         self.out.append("\t.balign\t16")
