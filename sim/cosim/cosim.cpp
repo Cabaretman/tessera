@@ -6,8 +6,8 @@
 // stub at the reset vector jumps to the ELF entry point; tsim starts at
 // the reset vector too and runs the same stub.
 //
-// Every instruction the core retires is matched against one tsim step,
-// and the first difference stops the run with both
+// Every instruction the core retires or traps on is matched against
+// one tsim step, and the first difference stops the run with both
 // records printed. A trap that hart_trap_fatal() calls fatal also
 // stops it: no handler is installed, or tsim saw an access fault,
 // which the core's bus cannot report.
@@ -77,6 +77,8 @@ void print_record(FILE *f, const char *who, uint64_t n,
   std::fprintf(f, "  %-4s %10" PRIu64 " %08" PRIx32 " %08" PRIx32
                   " next %08" PRIx32,
                who, n, r.pc, r.inst, r.next_pc);
+  if (r.trap)
+    std::fprintf(f, " trap");
   if (r.rd)
     std::fprintf(f, " x%-2u %08" PRIx32, r.rd, r.rd_val);
   if (r.mem)
@@ -100,7 +102,7 @@ bool reads_timing_csr(uint32_t inst) {
 
 bool same(const struct retire &a, const struct retire &b) {
   if (a.pc != b.pc || a.inst != b.inst || a.next_pc != b.next_pc ||
-      a.rd != b.rd || a.mem != b.mem)
+      a.trap != b.trap || a.rd != b.rd || a.mem != b.mem)
     return false;
   if (a.rd && a.rd_val != b.rd_val)
     return false;
@@ -248,6 +250,7 @@ private:
     core.next_pc = dut_.rvfi_next_pc_o;
     core.rd = dut_.rvfi_rd_o;
     core.rd_val = dut_.rvfi_rd_wdata_o;
+    core.trap = dut_.rvfi_trap_o;
     core.mem = dut_.rvfi_mem_valid_o;
     if (core.mem) {
       core.mem_write = dut_.rvfi_mem_we_o;

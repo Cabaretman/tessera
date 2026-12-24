@@ -118,6 +118,16 @@ package ts_pkg;
     CSR_RC = 2'b11
   } csr_op_e;
 
+  // Synchronous exception causes, as written to mcause.
+  typedef enum logic [3:0] {
+    EXC_INST_MISALIGNED  = 4'd0,
+    EXC_ILLEGAL          = 4'd2,
+    EXC_BREAKPOINT       = 4'd3,
+    EXC_LOAD_MISALIGNED  = 4'd4,
+    EXC_STORE_MISALIGNED = 4'd6,
+    EXC_ECALL_M          = 4'd11
+  } exc_cause_e;
+
   // ---------------------------------------------------------------------
   // Decoded control word.
   //

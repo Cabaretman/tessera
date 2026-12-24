@@ -4,7 +4,9 @@
 // inputs, and compares the combinational read data and illegal flag
 // before the clock edge. Addresses mix every implemented CSR, the
 // read-zero counter blocks, their neighbours, and random addresses, so
-// both sides of every existence boundary are hit.
+// both sides of every existence boundary are hit. Some cycles take a
+// trap or an MRET instead of an access, as the core does from WB, and
+// the mtvec and mepc outputs are checked every cycle.
 
 #include <cstdint>
 #include <vector>
@@ -57,6 +59,19 @@ struct Model {
       v = 0;
       return zero_block(a);
     }
+  }
+
+  void trap(uint32_t cause, uint32_t pc, uint32_t tval) {
+    mepc = pc & ~3u;
+    mcause = cause;
+    mtval = tval;
+    mpie = mie;
+    mie = false;
+  }
+
+  void mret() {
+    mie = mpie;
+    mpie = true;
   }
 
   void step(bool valid, uint32_t a, uint32_t op, bool we, uint32_t w,
@@ -127,6 +142,8 @@ int main(int argc, char **argv) {
   dut.rst_ni = 0;
   dut.valid_i = 0;
   dut.retire_i = 0;
+  dut.trap_i = 0;
+  dut.mret_i = 0;
   dut.eval();
   dut.clk_i = 1;
   dut.eval();
@@ -139,7 +156,12 @@ int main(int argc, char **argv) {
     const uint32_t a = pick_addr(t);
     const uint32_t op = 1 + t.below(3);
     const bool we = t.below(4) != 0;
-    const bool valid = t.below(8) != 0;
+    // One cycle in 16 is a trap and one an MRET, with no access.
+    const uint32_t event = t.below(16);
+    const bool trap = event == 0, mret = event == 1;
+    const bool valid = !trap && !mret && t.below(8) != 0;
+    const uint32_t cause = t.coin() ? t.below(16) : t.u32();
+    const uint32_t tpc = t.u32(), tval = t.operand();
     // Bias writes to the counters toward values near a carry.
     uint32_t w = t.operand();
     if ((a & 0xff) <= 0x82 && t.below(4) == 0)
@@ -160,7 +182,16 @@ int main(int argc, char **argv) {
     dut.irq_soft_i = irq_s;
     dut.irq_timer_i = irq_t;
     dut.irq_ext_i = irq_e;
+    dut.trap_i = trap;
+    dut.trap_cause_i = cause;
+    dut.trap_pc_i = tpc >> 2;
+    dut.trap_tval_i = tval;
+    dut.mret_i = mret;
     dut.eval();
+
+    t.check(dut.mtvec_o == m.mtvec && dut.mepc_o == m.mepc,
+            "mtvec_o 0x%08x mepc_o 0x%08x, expected 0x%08x 0x%08x",
+            dut.mtvec_o, dut.mepc_o, m.mtvec, m.mepc);
 
     const uint32_t mip = (irq_s << 3) | (irq_t << 7) | (irq_e << 11);
     uint32_t exp = 0;
@@ -174,6 +205,10 @@ int main(int argc, char **argv) {
               dut.rdata_o, exp);
 
     m.step(valid, a, op, we, w, legal, exp, retire);
+    if (trap)
+      m.trap(cause, tpc, tval);
+    else if (mret)
+      m.mret();
     dut.clk_i = 1;
     dut.eval();
     dut.clk_i = 0;

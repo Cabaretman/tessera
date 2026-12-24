@@ -42,6 +42,12 @@
 // writing instruction itself. A write to mcountinhibit likewise only
 // affects counting from the next cycle, so the writing instruction is
 // counted or not according to the old setting.
+//
+// trap_i takes an exception for the instruction in WB: mepc, mcause and
+// mtval are written, MIE moves to MPIE and is cleared. mret_i returns:
+// MIE takes MPIE and MPIE is set. MPP is always M, so neither touches
+// it. mtvec_o and mepc_o give the core the trap and return targets; a
+// write to either by one instruction is seen by the next one in WB.
 
 module ts_csr
   import ts_pkg::*;
@@ -63,7 +69,17 @@ module ts_csr
   input  logic [63:0] mtime_i,
   input  logic        irq_soft_i,
   input  logic        irq_timer_i,
-  input  logic        irq_ext_i
+  input  logic        irq_ext_i,
+
+  // Trap entry and return for the instruction in WB. At most one of
+  // trap_i, mret_i and a legal write is set in a cycle.
+  input  logic        trap_i,
+  input  logic [31:0] trap_cause_i,
+  input  logic [31:2] trap_pc_i,
+  input  logic [31:0] trap_tval_i,
+  input  logic        mret_i,
+  output logic [31:0] mtvec_o,
+  output logic [31:0] mepc_o
 );
 
   localparam logic [31:0] MISA = 32'h4000_1100;  // MXL=1, I, M
@@ -133,6 +149,8 @@ module ts_csr
 
   assign illegal_o = !exists || (we_i && (addr_i[11:10] == 2'b11));
   assign rdata_o   = rdata;
+  assign mtvec_o   = mtvec_q;
+  assign mepc_o    = mepc_q;
 
   // ---------------------------------------------------------------------
   // Write
@@ -179,6 +197,17 @@ module ts_csr
       if (wr(12'h341)) mepc_q   <= {wdata[31:2], 2'b00};
       if (wr(12'h342)) mcause_q <= wdata;
       if (wr(12'h343)) mtval_q  <= wdata;
+
+      if (trap_i) begin
+        mepc_q         <= {trap_pc_i, 2'b00};
+        mcause_q       <= trap_cause_i;
+        mtval_q        <= trap_tval_i;
+        mstatus_mpie_q <= mstatus_mie_q;
+        mstatus_mie_q  <= 1'b0;
+      end else if (mret_i) begin
+        mstatus_mie_q  <= mstatus_mpie_q;
+        mstatus_mpie_q <= 1'b1;
+      end
 
       if (wr(12'hb00))
         mcycle_q[31:0] <= wdata;

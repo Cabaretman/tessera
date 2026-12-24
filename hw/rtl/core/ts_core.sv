@@ -34,14 +34,24 @@
 // data memory are the same array with no cache in between.
 //
 // CSR instructions access ts_csr from WB, so a dependent instruction
-// right behind one stalls a cycle as it does after a load. Other system
-// instructions do nothing yet, illegal instructions (including illegal
-// CSR accesses) are ignored, and there are no traps.
+// right behind one stalls a cycle as it does after a load.
 //
-// Every instruction that completes appears once on the rvfi_* port in
-// WB, in program order, with what it did to the register file and
-// memory. The fields follow tsim's retirement record so that the two
-// can be compared instruction by instruction.
+// Exceptions are precise and taken in WB. Each stage that can detect
+// one marks the instruction and records the cause: ID for illegal
+// instructions, ECALL, EBREAK and JAL to a misaligned target, EX for
+// branches and JALR to a misaligned target and for misaligned loads and
+// stores, WB itself for an illegal CSR access. A marked instruction has
+// no effect on the way down: it does not redirect fetch, does not reach
+// the data port and does not write rd. When it reaches WB, ts_csr saves
+// the pc, cause and tval, every younger instruction is flushed, a store
+// in MEM included, and fetch restarts at the mtvec base. MRET leaves WB
+// the same way towards mepc. Both cost four bubbles. WFI does nothing,
+// which is allowed while nothing can interrupt the core.
+//
+// Every instruction that completes or traps appears once on the rvfi_*
+// port in WB, in program order, with what it did to the register file
+// and memory. The fields follow tsim's retirement record so that the
+// two can be compared instruction by instruction.
 
 module ts_core
   import ts_pkg::*;
@@ -82,7 +92,8 @@ module ts_core
   output logic        rvfi_mem_we_o,
   output logic [2:0]  rvfi_mem_size_o,  // bytes
   output logic [31:0] rvfi_mem_addr_o,
-  output logic [31:0] rvfi_mem_data_o   // stored, or loaded before extension
+  output logic [31:0] rvfi_mem_data_o,  // stored, or loaded before extension
+  output logic        rvfi_trap_o       // trapped; next_pc is the handler
 );
 
   // Pipeline control, driven further down.
@@ -94,6 +105,8 @@ module ts_core
   logic [31:0] id_target;
   logic        ex_redirect;  // taken branch, JALR or FENCE.I in EX
   logic [31:0] ex_target;
+  logic        wb_flush;     // trap or MRET in WB: kill everything younger
+  logic [31:0] wb_target;
 
   // ---------------------------------------------------------------------
   // IF
@@ -102,6 +115,7 @@ module ts_core
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)          pc_q <= BOOT_ADDR;
+    else if (wb_flush)    pc_q <= wb_target;
     else if (ex_redirect) pc_q <= ex_target;
     else if (hold)        pc_q <= pc_q;
     else if (id_redirect) pc_q <= id_target;
@@ -137,6 +151,8 @@ module ts_core
         id_valid_q <= !(ex_redirect || id_redirect);
         id_pc_q    <= pc_q;
       end
+      if (wb_flush)
+        id_valid_q <= 1'b0;
     end
   end
 
@@ -185,15 +201,33 @@ module ts_core
 
   // JAL needs no register, so its target is known in ID. A redirect
   // from EX in the same cycle is from an older instruction and wins in
-  // the PC mux; the JAL itself is then killed on its way into EX.
+  // the PC mux; the JAL itself is then killed on its way into EX. A JAL
+  // to a misaligned target traps instead, and does not redirect, so no
+  // misaligned address ever reaches the fetch port. The offset is even,
+  // so only bit 1 can be set.
   assign id_target   = id_pc_q + id_ctrl.imm;
-  assign id_redirect = id_valid_q && id_ctrl.jal;
+  assign id_redirect = id_valid_q && id_ctrl.jal && !id_target[1];
+
+  logic       id_exc;
+  exc_cause_e id_cause;
+
+  always_comb begin
+    id_exc   = 1'b1;
+    id_cause = EXC_ILLEGAL;
+    if (id_ctrl.illegal)                  id_cause = EXC_ILLEGAL;
+    else if (id_ctrl.ecall)               id_cause = EXC_ECALL_M;
+    else if (id_ctrl.ebreak)              id_cause = EXC_BREAKPOINT;
+    else if (id_ctrl.jal && id_target[1]) id_cause = EXC_INST_MISALIGNED;
+    else                                  id_exc   = 1'b0;
+  end
 
   // ID/EX
   logic [31:0] ex_pc_q;
   logic [31:0] ex_inst_q;
   logic [31:0] ex_rs1_q;
   logic [31:0] ex_rs2_q;
+  logic        ex_exc_q;
+  exc_cause_e  ex_cause_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -203,13 +237,21 @@ module ts_core
       ex_ctrl_q  <= '0;
       ex_rs1_q   <= '0;
       ex_rs2_q   <= '0;
-    end else if (!ex_stall) begin
-      ex_valid_q <= id_valid_q && !stall && !ex_redirect;
-      ex_pc_q    <= id_pc_q;
-      ex_inst_q  <= id_inst;
-      ex_ctrl_q  <= id_ctrl;
-      ex_rs1_q   <= id_rs1_val;
-      ex_rs2_q   <= id_rs2_val;
+      ex_exc_q   <= 1'b0;
+      ex_cause_q <= EXC_ILLEGAL;
+    end else begin
+      if (!ex_stall) begin
+        ex_valid_q <= id_valid_q && !stall && !ex_redirect;
+        ex_pc_q    <= id_pc_q;
+        ex_inst_q  <= id_inst;
+        ex_ctrl_q  <= id_ctrl;
+        ex_rs1_q   <= id_rs1_val;
+        ex_rs2_q   <= id_rs2_val;
+        ex_exc_q   <= id_exc;
+        ex_cause_q <= id_cause;
+      end
+      if (wb_flush)
+        ex_valid_q <= 1'b0;
     end
   end
 
@@ -294,7 +336,7 @@ module ts_core
     .clk_i    (clk_i),
     .rst_ni   (rst_ni),
     .start_i  (ex_div && !div_busy),
-    .kill_i   (1'b0),
+    .kill_i   (wb_flush),
     .op_i     (ex_ctrl_q.div_op),
     .a_i      (ex_rs1),
     .b_i      (ex_rs2),
@@ -314,12 +356,43 @@ module ts_core
     .result_o (mem_mul)
   );
 
-  // The ALU computes branch and JALR targets.
-  assign ex_redirect = ex_valid_q &&
-                       (ex_ctrl_q.jalr || ex_ctrl_q.fence_i ||
-                        (ex_ctrl_q.branch && ex_br_taken));
+  // The ALU computes branch and JALR targets. A transfer to a target
+  // with bit 1 set traps instead of redirecting, as JAL does in ID; bit
+  // 0 is always clear, from an even branch offset or by JALR's
+  // definition.
+  logic ex_taken;
+
+  assign ex_taken    = ex_ctrl_q.jalr || ex_ctrl_q.fence_i ||
+                       (ex_ctrl_q.branch && ex_br_taken);
   assign ex_target   = ex_ctrl_q.fence_i ? ex_pc4 :
                        {ex_alu[31:1], ex_alu[0] & ~ex_ctrl_q.jalr};
+  assign ex_redirect = ex_valid_q && ex_taken && !ex_target[1];
+
+  // Exceptions found here: misaligned targets, and loads and stores not
+  // aligned to their size. One marked in ID takes precedence.
+  logic       ex_mis_mem;
+  logic       ex_exc;
+  exc_cause_e ex_cause;
+
+  always_comb begin
+    unique case (ex_ctrl_q.mem_size[1:0])
+      2'b00:   ex_mis_mem = 1'b0;
+      2'b01:   ex_mis_mem = ex_alu[0];
+      default: ex_mis_mem = (ex_alu[1:0] != 2'b00);
+    endcase
+    ex_mis_mem = ex_mis_mem && (ex_ctrl_q.mem_re || ex_ctrl_q.mem_we);
+
+    ex_exc   = 1'b1;
+    ex_cause = ex_cause_q;
+    if (ex_exc_q)
+      ex_cause = ex_cause_q;
+    else if (ex_taken && ex_target[1])
+      ex_cause = EXC_INST_MISALIGNED;
+    else if (ex_mis_mem)
+      ex_cause = ex_ctrl_q.mem_we ? EXC_STORE_MISALIGNED : EXC_LOAD_MISALIGNED;
+    else
+      ex_exc = 1'b0;
+  end
 
   // A CSR instruction carries its write operand, rs1 or the immediate,
   // down to WB in the result register.
@@ -331,21 +404,26 @@ module ts_core
                      ex_ctrl_q.csr                ? ex_csr_operand :
                      (ex_ctrl_q.wb_sel == WB_PC4) ? ex_pc4 : ex_alu;
 
-  // Address of the next instruction in program order, for retirement.
-  // JAL redirected from ID, but the ALU has its target here as well.
+  // Address of the next instruction in program order, for retirement,
+  // and the tval of a misaligned target. JAL redirected from ID, but the
+  // ALU has its target here as well.
   logic [31:0] ex_next_pc;
 
   assign ex_next_pc = ex_ctrl_q.jal ? ex_alu :
-                      ex_redirect   ? ex_target : ex_pc4;
+                      ex_taken      ? ex_target : ex_pc4;
 
   // EX/MEM
   logic [31:0] mem_rs2_q;
   logic [31:0] mem_pc_q;
   logic [31:0] mem_inst_q;
   logic [31:0] mem_next_pc_q;
+  logic        mem_exc_q;
+  exc_cause_e  mem_cause_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
+      mem_exc_q     <= 1'b0;
+      mem_cause_q   <= EXC_ILLEGAL;
       mem_valid_q  <= 1'b0;
       mem_ctrl_q   <= '0;
       mem_result_q <= '0;
@@ -354,7 +432,9 @@ module ts_core
       mem_inst_q    <= '0;
       mem_next_pc_q <= '0;
     end else begin
-      mem_valid_q  <= ex_valid_q && !ex_stall;
+      mem_valid_q  <= ex_valid_q && !ex_stall && !wb_flush;
+      mem_exc_q     <= ex_exc;
+      mem_cause_q   <= ex_cause;
       mem_ctrl_q   <= ex_ctrl_q;
       mem_result_q <= ex_result;
       mem_rs2_q    <= ex_rs2;
@@ -372,8 +452,9 @@ module ts_core
 
   assign mem_off = mem_result_q[1:0];
 
-  // Byte enables and store data shifted into the addressed lanes.
-  // Misaligned accesses are not detected yet.
+  // Byte enables and store data shifted into the addressed lanes. A
+  // misaligned access never gets here, and nothing younger than a trap
+  // or MRET in WB may reach memory.
   always_comb begin
     unique case (mem_ctrl_q.mem_size[1:0])
       2'b00:   mem_be = 4'b0001 << mem_off;
@@ -382,14 +463,15 @@ module ts_core
     endcase
   end
 
-  assign dmem_req_o   = mem_valid_q && (mem_ctrl_q.mem_re || mem_ctrl_q.mem_we);
+  assign dmem_req_o   = mem_valid_q && (mem_ctrl_q.mem_re || mem_ctrl_q.mem_we) &&
+                        !mem_exc_q && !wb_flush;
   assign dmem_we_o    = mem_ctrl_q.mem_we;
   assign dmem_be_o    = mem_be;
   assign dmem_addr_o  = {mem_result_q[31:2], 2'b00};
   assign dmem_wdata_o = mem_rs2_q << {mem_off, 3'b000};
 
-  // MEM/WB. The whole control word travels to WB; most of it is not
-  // needed there until traps and CSRs are added.
+  // MEM/WB. The whole control word travels to WB, though not every field
+  // is used there.
   logic        wb_valid_q;
   /* verilator lint_off UNUSEDSIGNAL */
   ctrl_t       wb_ctrl_q;
@@ -399,10 +481,14 @@ module ts_core
   logic [31:0] wb_inst_q;
   logic [31:0] wb_next_pc_q;
   logic [31:0] wb_store_q;   // store data, unshifted, unused bytes zero
+  logic        wb_exc_q;
+  exc_cause_e  wb_cause_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wb_valid_q  <= 1'b0;
+      wb_exc_q    <= 1'b0;
+      wb_cause_q  <= EXC_ILLEGAL;
       wb_ctrl_q   <= '0;
       wb_result_q <= '0;
       wb_pc_q      <= '0;
@@ -410,7 +496,9 @@ module ts_core
       wb_next_pc_q <= '0;
       wb_store_q   <= '0;
     end else begin
-      wb_valid_q  <= mem_valid_q;
+      wb_valid_q  <= mem_valid_q && !wb_flush;
+      wb_exc_q    <= mem_exc_q;
+      wb_cause_q  <= mem_cause_q;
       wb_ctrl_q   <= mem_ctrl_q;
       wb_result_q <= mem_ctrl_q.mul ? mem_mul : mem_result_q;
       wb_pc_q      <= mem_pc_q;
@@ -444,6 +532,38 @@ module ts_core
 
   logic [31:0] csr_rdata;
   logic        csr_illegal;
+  // mtvec MODE only matters for interrupts, which do not exist yet.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [31:0] csr_mtvec;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [31:0] csr_mepc;
+
+  // A trap is taken for an instruction marked on the way down, or for
+  // an illegal CSR access found here. tval is rebuilt from what WB
+  // already holds: the instruction, its pc, the jump target (next pc)
+  // or the load/store address (result).
+  logic        wb_trap;
+  logic        wb_mret;
+  exc_cause_e  wb_cause;
+  logic [31:0] wb_tval;
+
+  assign wb_trap  = wb_valid_q && (wb_exc_q || (wb_ctrl_q.csr && csr_illegal));
+  assign wb_mret  = wb_valid_q && wb_ctrl_q.mret;
+  assign wb_cause = wb_exc_q ? wb_cause_q : EXC_ILLEGAL;
+
+  always_comb begin
+    unique case (wb_cause)
+      EXC_ILLEGAL:          wb_tval = wb_inst_q;
+      EXC_BREAKPOINT:       wb_tval = wb_pc_q;
+      EXC_INST_MISALIGNED:  wb_tval = wb_next_pc_q;
+      EXC_LOAD_MISALIGNED,
+      EXC_STORE_MISALIGNED: wb_tval = wb_result_q;
+      default:              wb_tval = '0;  // ECALL
+    endcase
+  end
+
+  assign wb_flush  = wb_trap || wb_mret;
+  assign wb_target = wb_trap ? {csr_mtvec[31:2], 2'b00} : csr_mepc;
 
   ts_csr u_csr (
     .clk_i       (clk_i),
@@ -455,16 +575,22 @@ module ts_core
     .operand_i   (wb_result_q),
     .rdata_o     (csr_rdata),
     .illegal_o   (csr_illegal),
-    .retire_i    (wb_valid_q),
+    .retire_i    (wb_valid_q && !wb_trap),
     .mtime_i     (mtime_i),
     .irq_soft_i  (irq_soft_i),
     .irq_timer_i (irq_timer_i),
-    .irq_ext_i   (irq_ext_i)
+    .irq_ext_i   (irq_ext_i),
+    .trap_i      (wb_trap),
+    .trap_cause_i(32'(wb_cause)),
+    .trap_pc_i   (wb_pc_q[31:2]),
+    .trap_tval_i (wb_tval),
+    .mret_i      (wb_mret),
+    .mtvec_o     (csr_mtvec),
+    .mepc_o      (csr_mepc)
   );
 
-  // An illegal CSR access writes nothing, rd included.
-  assign wb_we  = wb_valid_q && wb_ctrl_q.rd_we &&
-                  !(wb_ctrl_q.csr && csr_illegal);
+  // A trapping instruction writes nothing, rd included.
+  assign wb_we  = wb_valid_q && wb_ctrl_q.rd_we && !wb_trap;
   assign wb_rd  = wb_ctrl_q.rd;
   assign wb_val = wb_ctrl_q.mem_re ? wb_load :
                   wb_ctrl_q.csr    ? csr_rdata : wb_result_q;
@@ -491,12 +617,13 @@ module ts_core
   assign rvfi_valid_o     = wb_valid_q;
   assign rvfi_pc_o        = wb_pc_q;
   assign rvfi_insn_o      = wb_inst_q;
-  assign rvfi_next_pc_o   = wb_next_pc_q;
+  assign rvfi_next_pc_o   = wb_flush ? wb_target : wb_next_pc_q;
   assign rvfi_rd_o        = wb_we ? wb_rd : 5'd0;
   assign rvfi_rd_wdata_o  = wb_we ? wb_val : 32'd0;
-  assign rvfi_mem_valid_o = wb_ctrl_q.mem_re || wb_ctrl_q.mem_we;
+  assign rvfi_mem_valid_o = (wb_ctrl_q.mem_re || wb_ctrl_q.mem_we) && !wb_trap;
   assign rvfi_mem_we_o    = wb_ctrl_q.mem_we;
   assign rvfi_mem_addr_o  = wb_result_q;
   assign rvfi_mem_data_o  = wb_ctrl_q.mem_we ? wb_store_q : wb_load_unext;
+  assign rvfi_trap_o      = wb_trap;
 
 endmodule
