@@ -12,6 +12,12 @@
 // stops it: no handler is installed, or tsim saw an access fault,
 // which the core's bus cannot report.
 //
+// Two checks cover what retirement records cannot show. No fetch may
+// go to a misaligned address. Every store the core sends to the bus
+// must belong to the instruction that retires right after it; a store
+// from a flushed instruction would otherwise go unnoticed whenever the
+// re-executed store writes the same value.
+//
 // The cycle counter and the timer are not architectural state tsim can
 // predict: a read of mcycle, cycle or time (or their high halves) takes
 // the core's value, which is then copied into tsim's register file.
@@ -164,6 +170,15 @@ public:
     for (uint64_t cycle = 0; cycle < max_cycles; ++cycle) {
       if (!tick())
         return kExitMismatch;
+      if (store_sent_ &&
+          !(dut_.rvfi_valid_o && dut_.rvfi_mem_valid_o && dut_.rvfi_mem_we_o &&
+            !dut_.rvfi_trap_o &&
+            (dut_.rvfi_mem_addr_o & ~3u) == store_addr_)) {
+        std::fprintf(stderr, "cosim: core store to %08" PRIx32
+                             " did not retire after %" PRIu64
+                             " instructions\n", store_addr_, retired_);
+        return kExitMismatch;
+      }
       if (dut_.rvfi_valid_o) {
         int st = retire();
         if (st >= 0)
@@ -190,7 +205,16 @@ private:
     dut_.clk_i = 1;
     dut_.eval();
 
+    store_sent_ = dreq && dwe;
+    store_addr_ = daddr;
+
     bool ok = true;
+    if (ireq && (iaddr & 3) != 0) {
+      // No fetch may go out to a misaligned address, even on a path
+      // that is later flushed.
+      std::fprintf(stderr, "cosim: core fetch from %08" PRIx32 "\n", iaddr);
+      ok = false;
+    }
     if (ireq) {
       // Fetches run ahead of the program and may leave memory on the
       // wrong path; those words are never executed.
@@ -304,6 +328,8 @@ private:
   struct bus ref_bus_ = {};
   struct hart hart_ = {};
   uint64_t retired_ = 0;
+  bool store_sent_ = false;  // a store went to the bus at the last edge
+  uint32_t store_addr_ = 0;
 };
 
 } // namespace
