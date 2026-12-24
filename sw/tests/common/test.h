@@ -29,6 +29,7 @@ test_entry:
 #define NOPS_0
 #define NOPS_1 nop
 #define NOPS_2 nop; nop
+#define NOPS_3 nop; nop; nop
 #define NOPS(n) NOPS_ ## n
 
 /* Run `code`, then require reg == expected. */
@@ -140,5 +141,64 @@ test_ ## n:					\
 	j 2f;					\
 1:	j test_fail;				\
 2:
+
+/*
+ * Traps. TRAP_SETUP installs trap_skip (crt0.S) as the handler. A trap
+ * case opens with TEST_TRAP_BEGIN, sets up, marks the instruction that
+ * must trap with TRAP_AT, and closes with TEST_TRAP_END, which requires
+ * exactly one trap, with the given cause, at that instruction, and a
+ * tval equal to t6 after the trailing code has run. TEST_EXPECT checks
+ * a register afterwards, for instance that rd was not written.
+ */
+
+#define CAUSE_INST_MISALIGNED	0
+#define CAUSE_ILLEGAL		2
+#define CAUSE_BREAKPOINT	3
+#define CAUSE_LOAD_MISALIGNED	4
+#define CAUSE_STORE_MISALIGNED	6
+#define CAUSE_ECALL_M		11
+
+#define TRAP_SETUP		\
+	la t5, trap_skip;	\
+	csrw mtvec, t5
+
+#define TEST_TRAP_BEGIN(n)	\
+test_ ## n:			\
+	li TESTNUM, n;		\
+	li s5, 0
+
+#define TRAP_AT(n) trap_ ## n:
+
+#define TEST_TRAP_END(n, cause, ...)		\
+	li t5, 1;				\
+	beq s5, t5, 1f;				\
+	j test_fail;				\
+1:	li t5, cause;				\
+	beq s2, t5, 1f;				\
+	j test_fail;				\
+1:	la t5, trap_ ## n;			\
+	beq s3, t5, 1f;				\
+	j test_fail;				\
+1:	__VA_ARGS__;				\
+	beq s4, t6, 1f;				\
+	j test_fail;				\
+1:
+
+/* tval forms for TEST_TRAP_END. */
+#define TVAL_ZERO(n)	li t6, 0
+#define TVAL_PC(n)	la t6, trap_ ## n
+#define TVAL_INSN(n)	la t6, trap_ ## n; lw t6, 0(t6)
+
+#define TEST_EXPECT(reg, val)	\
+	li t6, val;		\
+	beq reg, t6, 1f;	\
+	j test_fail;		\
+1:
+
+/* No trap at all for a case that must not trap. */
+#define TEST_NO_TRAP		\
+	beq s5, zero, 1f;	\
+	j test_fail;		\
+1:
 
 #endif
