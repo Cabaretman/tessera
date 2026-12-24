@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D010
-Next increment: D011 (synchronous exceptions)
+Last completed increment: D011
+Next increment: D012 (interrupts)
 
 ## Current state
 
@@ -16,20 +16,30 @@ on an iterative divider that holds EX for 33 cycles, or one for
 division by zero and signed overflow. CSR instructions read and write
 ts_csr from WB, so they stall a dependent instruction right behind them
 as a load does. Only M-mode exists, so the CSRs that come with S and U
-modes are absent. An illegal CSR access is ignored until D011 adds
-traps; tsim raises illegal instruction for it. Code needs no scheduling. CSR and system
-instructions are no-ops, and there are no traps or misalignment checks.
-Each completed instruction is reported once on the rvfi_* retirement
-port in WB.
+modes are absent.
 
-tsim runs RV32I ELF executables built by GCC, and every RV32I
-instruction has a directed test program. cosim (sim/cosim) runs an ELF
-on the core and on tsim together and compares each retirement; all 38
-ISA tests pass under it, FENCE.I self-modifying code included.
+Exceptions are precise and taken in WB: illegal instructions and CSR
+accesses, ECALL, EBREAK, misaligned loads and stores, and jumps or taken
+branches to a misaligned target. MRET returns from WB as well. A trap or
+MRET flushes everything younger, a store in MEM and a divide in progress
+included, and costs four bubbles. Synchronous exceptions always go to
+the mtvec base. WFI does nothing yet. There are no interrupts and no
+access faults: the bus cannot report an error.
 
-tgen (tools/tgen) writes constrained-random RV32I programs. `make test`
-runs a batch of 200 under cosim, seeded from TB_SEED, so CI covers a
-fixed batch and a new one on every push.
+Each completed or trapping instruction is reported once on the rvfi_*
+retirement port in WB.
+
+tsim runs RV32IM ELF executables built by GCC and takes traps the same
+way. Access faults, and any trap while mtvec is still zero, end a run
+instead (exit status 3). cosim (sim/cosim) runs an ELF on the core and
+on tsim together and compares each retirement, traps included, and
+checks that every store the core sends to the bus belongs to the next
+instruction to retire.
+
+tgen (tools/tgen) writes constrained-random programs, with traps and
+MRET among the blocks. `make test` runs a batch of 200 under cosim,
+seeded from TB_SEED, so CI covers a fixed batch and a new one on every
+push.
 
 | Unit         | File                         | Testbench            |
 |--------------|------------------------------|----------------------|
@@ -47,19 +57,46 @@ fixed batch and a new one on every push.
 Decoder coverage: RV32I, M, Zicsr, Zifencei, ECALL/EBREAK/MRET/WFI. A
 encodings decode as illegal.
 
-tsim (sim/tsim): RV32IM and the same machine-mode CSRs, flat ROM + DRAM, system controller EXIT
-register, ELF32 loader, --trace. Exceptions stop the run (exit status
-3); there is no trap delivery and no CSR support yet. FENCE and FENCE.I
-are no-ops.
+tsim (sim/tsim): RV32IM, the same machine-mode CSRs and trap rules,
+flat ROM + DRAM, system controller EXIT register, ELF32 loader,
+--trace. FENCE and FENCE.I are no-ops.
 
-ISA tests (sw/tests): crt0, a linker script for DRAM at 0x8000_0000 and
-a macro header. One program per instruction under sw/tests/rv32i, 38 in
-all, about 900 numbered cases. A failing case reports its number through
-EXIT. `make test-isa` runs them on tsim; the RTL core will run the same
-ELFs from D005 on. The *_BYPASS cases cover forwarding distances 0-2 and
-only mean something once the pipeline exists.
+ISA tests (sw/tests): crt0 with a shared trap handler, a linker script
+for DRAM at 0x8000_0000 and a macro header. Suites rv32i (one program
+per instruction), rv32m, zicsr and trap, 61 programs in all. A failing
+case reports its number through EXIT. `make test-isa` runs them on
+tsim, `make test-cosim` on the core in lockstep.
 
 ## Log
+
+### 2026-12-24 D011
+
+- ts_core: exceptions are marked where they are found (ID for illegal
+  instructions, ECALL, EBREAK and a misaligned JAL; EX for misaligned
+  branch and JALR targets and misaligned loads and stores; WB for an
+  illegal CSR access) and taken in WB. A marked instruction does not
+  redirect, reach the data port or write rd. tval is rebuilt in WB from
+  the instruction, its pc, its target or its address. MRET leaves from
+  WB too. Either flushes all younger stages and kills the divider.
+- ts_csr: trap entry (mepc, mcause, mtval, MIE into MPIE) and MRET;
+  mtvec and mepc as outputs. ts_div: a kill input. Unit testbenches
+  cover both, the CSR one with random traps and returns mixed into its
+  accesses.
+- tsim: hart_step takes the trap instead of stopping; retirement
+  records carry a trap flag. MRET is implemented and WFI does nothing.
+  The simulators stop on access faults and on traps with mtvec zero.
+- cosim compares the trap flag, rejects misaligned fetch addresses,
+  and checks that every store on the bus retires right after.
+- sw/tests/trap: illegal encodings and CSR accesses, ECALL and EBREAK,
+  misaligned loads, stores and jumps, MRET and mstatus stacking, and a
+  matrix of seven trap kinds and MRET against seven victim instructions
+  at distances 0-3, plus a divide killed mid-way. tgen adds trap
+  blocks; a batch of 200 takes about 1800 traps.
+- Checked: dropping any of the flushes, the divider kill, the rd write
+  gate, the trap/redirect priority or the minstret gate fails trap
+  programs under cosim; letting a misaligned jump redirect is caught
+  by the fetch check. The store flush is caught by pipe.S and by 41 of
+  200 random programs through the store check.
 
 ### 2026-12-23 D010
 
