@@ -263,9 +263,10 @@ bool run_reference(const std::vector<uint32_t> &code,
     hart.x[i] = init[i];
   bool ok = false;
   for (int n = 0; n < 1000000; ++n) {
-    if (hart_step(&hart, &bus, &ret) != EXC_NONE) {
+    const int cause = hart_step(&hart, &bus, &ret);
+    if (hart_trap_fatal(&hart, cause)) {
       std::printf("[core] tsim: %s at pc %08x tval %08x\n",
-                  exc_name(hart.cause), hart.pc, hart.tval);
+                  exc_name(cause), ret.pc, hart.tval);
       break;
     }
     if (bus.syscon.exited) {

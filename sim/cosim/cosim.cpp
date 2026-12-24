@@ -6,8 +6,11 @@
 // stub at the reset vector jumps to the ELF entry point; tsim starts at
 // the reset vector too and runs the same stub.
 //
-// Every instruction the core retires is matched against one tsim step.
-// The first difference stops the run with both records printed.
+// Every instruction the core retires is matched against one tsim step,
+// and the first difference stops the run with both
+// records printed. A trap that hart_trap_fatal() calls fatal also
+// stops it: no handler is installed, or tsim saw an access fault,
+// which the core's bus cannot report.
 //
 // The cycle counter and the timer are not architectural state tsim can
 // predict: a read of mcycle, cycle or time (or their high halves) takes
@@ -16,7 +19,7 @@
 // Exit status:
 //   0-255  value written to EXIT (low 8 bits), identical on both sides
 //   2      usage or load error
-//   3      tsim raised an exception (the core has no traps yet)
+//   3      fatal trap on the tsim side
 //   4      retirement mismatch, or the core made a bad memory access
 //   124    cycle limit reached
 //
@@ -254,11 +257,12 @@ private:
     }
 
     struct retire ref;
-    if (hart_step(&hart_, &ref_bus_, &ref) != EXC_NONE) {
+    const int cause = hart_step(&hart_, &ref_bus_, &ref);
+    if (hart_trap_fatal(&hart_, cause)) {
       std::fprintf(stderr, "cosim: tsim: %s at pc %08" PRIx32
                            " (tval %08" PRIx32 ") after %" PRIu64
                            " instructions\n",
-                   exc_name(hart_.cause), hart_.pc, hart_.tval, retired_);
+                   exc_name(cause), ref.pc, hart_.tval, retired_);
       print_record(stderr, "core", retired_, core);
       return kExitException;
     }

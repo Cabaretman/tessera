@@ -299,8 +299,9 @@ static void test_jumps(void)
 
 	CHECK(exec1(JALR(3, 1, 2), DRAM_BASE, 0) == EXC_INST_MISALIGNED,
 	      "jalr to pc+2 misaligned");
-	CHECK(hart.tval == DRAM_BASE + 2 && hart.x[3] == 0 && hart.pc == DRAM_BASE,
-	      "misaligned jalr has no side effects");
+	CHECK(hart.tval == DRAM_BASE + 2 && hart.x[3] == 0 &&
+	      hart.csr.mepc == DRAM_BASE,
+	      "misaligned jalr traps without writing rd");
 	CHECK(exec1(enc_i(0x67, 3, 1, 1, 0), DRAM_BASE, 0) == EXC_ILLEGAL,
 	      "jalr funct3 != 0");
 }
@@ -386,12 +387,17 @@ static void test_mem(void)
 
 static void test_system(void)
 {
-	CHECK(exec1(ECALL, 0, 0) == EXC_ECALL_M && hart.pc == DRAM_BASE, "ecall");
+	CHECK(exec1(ECALL, 0, 0) == EXC_ECALL_M && hart.csr.mepc == DRAM_BASE &&
+	      hart.tval == 0, "ecall");
 	CHECK(exec1(EBREAK, 0, 0) == EXC_BREAKPOINT && hart.tval == DRAM_BASE,
 	      "ebreak");
 	CHECK(exec1(0x0000100f, 0, 0) == EXC_NONE, "fence.i");
 	CHECK(exec1(0x0ff0000f, 0, 0) == EXC_NONE, "fence");
-	CHECK(exec1(0x30200073, 0, 0) == EXC_ILLEGAL, "mret not yet supported");
+	CHECK(exec1(0x30200073, 0, 0) == EXC_NONE && hart.pc == 0, "mret");
+	CHECK(exec1(0x10500073, 0, 0) == EXC_NONE && hart.pc == DRAM_BASE + 4,
+	      "wfi completes at once");
+	CHECK(exec1(0x30200073 | 1u << 7, 0, 0) == EXC_ILLEGAL,
+	      "mret with rd != 0");
 	CHECK(exec1(0x00000000, 0, 0) == EXC_ILLEGAL, "all-zero word");
 	CHECK(exec1(0xffffffff, 0, 0) == EXC_ILLEGAL, "all-ones word");
 	CHECK(exec1(0x00004501, 0, 0) == EXC_ILLEGAL, "compressed encoding");
@@ -518,6 +524,128 @@ static void test_csr(void)
 
 	CHECK(exec1(enc_csr(0, 3, 0, 0x340), 0, 0) == EXC_ILLEGAL,
 	      "funct3 0 with a CSR address");
+}
+
+/* Run the word at DRAM_BASE with mtvec set to a handler at DRAM_BASE+0x100. */
+static int trap1(uint32_t inst, uint32_t x1, uint32_t x2)
+{
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x100;
+	hart.csr.mie = true;
+	hart.x[1] = x1;
+	hart.x[2] = x2;
+	hart.x[3] = 0x5a5a5a5a;
+	wr32(DRAM_BASE, inst);
+	return hart_step(&hart, &bus, &ret);
+}
+
+static void test_trap(void)
+{
+	static const struct {
+		uint32_t inst, x1;
+		int cause;
+		uint32_t tval;
+		const char *what;
+	} cases[] = {
+		{ 0x00000000, 0, EXC_ILLEGAL, 0x00000000, "all-zero word" },
+		{ 0xfff0a1f3, 0, EXC_ILLEGAL, 0xfff0a1f3, "csrrs on absent CSR" },
+		{ 0x00000073, 0, EXC_ECALL_M, 0, "ecall" },
+		{ 0x00100073, 0, EXC_BREAKPOINT, DRAM_BASE, "ebreak" },
+		{ 0x0040016f, 0, EXC_INST_MISALIGNED, 0, "jal +4 ok" },
+		{ 0x002081e7, DRAM_BASE, EXC_INST_MISALIGNED, DRAM_BASE + 2,
+		  "jalr to +2" },
+		{ 0x0020a183, DRAM_BASE + 0x201, EXC_LOAD_MISALIGNED,
+		  DRAM_BASE + 0x203, "lw at +3" },
+		{ 0x00209123, DRAM_BASE + 0x201, EXC_STORE_MISALIGNED,
+		  DRAM_BASE + 0x203, "sh at +3" },
+	};
+
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const int got = trap1(cases[i].inst, cases[i].x1, 0x11223344);
+
+		if (cases[i].inst == 0x0040016f) {
+			CHECK(got == EXC_NONE && !ret.trap, "%s", cases[i].what);
+			continue;
+		}
+		CHECK(got == cases[i].cause && hart.cause == cases[i].cause,
+		      "%s: cause %d", cases[i].what, got);
+		CHECK(hart.pc == DRAM_BASE + 0x100 && hart.csr.mepc == DRAM_BASE &&
+		      hart.csr.mcause == (uint32_t)cases[i].cause &&
+		      hart.csr.mtval == cases[i].tval,
+		      "%s: pc %08" PRIx32 " mepc %08" PRIx32 " mtval %08" PRIx32,
+		      cases[i].what, hart.pc, hart.csr.mepc, hart.csr.mtval);
+		CHECK(!hart.csr.mie && hart.csr.mpie, "%s: MIE stacked",
+		      cases[i].what);
+		CHECK(hart.x[3] == 0x5a5a5a5a, "%s: rd untouched", cases[i].what);
+		CHECK(ret.trap && ret.pc == DRAM_BASE && ret.inst == cases[i].inst &&
+		      ret.next_pc == DRAM_BASE + 0x100 && ret.rd == 0 && !ret.mem,
+		      "%s: retirement record", cases[i].what);
+		CHECK(hart.csr.minstret == 0 && hart.csr.mcycle == 1,
+		      "%s: minstret %" PRIu64 " mcycle %" PRIu64, cases[i].what,
+		      hart.csr.minstret, hart.csr.mcycle);
+		CHECK(!hart_trap_fatal(&hart, got), "%s: not fatal with a handler",
+		      cases[i].what);
+	}
+
+	/* A misaligned store writes nothing. */
+	uint32_t v;
+	wr32(DRAM_BASE + 0x200, 0);
+	wr32(DRAM_BASE + 0x204, 0);
+	trap1(0x0020a123, DRAM_BASE + 0x201, 0xffffffff);	/* sw x2, 2(x1) */
+	bus_load(&bus, DRAM_BASE + 0x200, 4, &v);
+	CHECK(v == 0, "misaligned sw left memory alone");
+	bus_load(&bus, DRAM_BASE + 0x204, 4, &v);
+	CHECK(v == 0, "misaligned sw left the next word alone");
+
+	/* Vectored mode does not move synchronous exceptions. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x101;
+	wr32(DRAM_BASE, 0x00000073);
+	hart_step(&hart, &bus, &ret);
+	CHECK_EQ(hart.pc, DRAM_BASE + 0x100, "vectored mtvec, ecall at base");
+
+	/* MRET: back to mepc, MIE from MPIE, MPIE set. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mepc = DRAM_BASE + 0x40;
+	hart.csr.mpie = false;
+	hart.csr.mie = true;
+	wr32(DRAM_BASE, 0x30200073);
+	CHECK(hart_step(&hart, &bus, &ret) == EXC_NONE &&
+	      hart.pc == DRAM_BASE + 0x40 && ret.next_pc == DRAM_BASE + 0x40 &&
+	      !ret.trap, "mret jumps to mepc");
+	CHECK(!hart.csr.mie && hart.csr.mpie, "mret restores MIE, sets MPIE");
+	CHECK(hart.csr.minstret == 1, "mret retires");
+
+	/* Round trip: trap, handler skips the instruction, mret. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x100;
+	hart.csr.mie = true;
+	wr32(DRAM_BASE, 0x00100073);			/* ebreak            */
+	wr32(DRAM_BASE + 4, ADDI(5, 0, 7));		/* li t0, 7          */
+	wr32(DRAM_BASE + 0x100, enc_csr(2, 6, 0, 0x341)); /* csrr t1, mepc   */
+	wr32(DRAM_BASE + 0x104, ADDI(6, 6, 4));
+	wr32(DRAM_BASE + 0x108, enc_csr(1, 0, 6, 0x341)); /* csrw mepc, t1   */
+	wr32(DRAM_BASE + 0x10c, 0x30200073);		/* mret              */
+	for (int n = 0; n < 6; n++)
+		hart_step(&hart, &bus, &ret);
+	CHECK(hart.x[5] == 7 && hart.pc == DRAM_BASE + 8 && hart.csr.mie &&
+	      hart.csr.mpie, "trap and return round trip");
+	CHECK(hart.csr.minstret == 5, "round trip retires five");
+
+	/* What ends a simulation. */
+	hart_reset(&hart, DRAM_BASE);
+	CHECK(hart_trap_fatal(&hart, EXC_ILLEGAL), "no handler: fatal");
+	CHECK(!hart_trap_fatal(&hart, EXC_NONE), "no trap: not fatal");
+	hart.csr.mtvec = DRAM_BASE + 0x100;
+	CHECK(!hart_trap_fatal(&hart, EXC_ECALL_M), "handler: not fatal");
+	CHECK(hart_trap_fatal(&hart, EXC_LOAD_ACCESS), "access fault: fatal");
+
+	/* A fetch fault traps with no instruction. */
+	hart_reset(&hart, 0x20000000);
+	hart.csr.mtvec = DRAM_BASE + 0x100;
+	CHECK(hart_step(&hart, &bus, &ret) == EXC_INST_ACCESS && ret.trap &&
+	      ret.inst == 0 && hart.csr.mtval == 0x20000000 &&
+	      hart.pc == DRAM_BASE + 0x100, "fetch fault traps");
 }
 
 /* Sum 1..100 in a loop and report the result through syscon. */
@@ -663,6 +791,7 @@ int main(void)
 	test_mem();
 	test_system();
 	test_csr();
+	test_trap();
 	test_program();
 	test_elf();
 

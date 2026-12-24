@@ -1,14 +1,15 @@
 /*
  * RV32I hart model.
  *
- * hart_step() executes one instruction. On success it fills a
- * retirement record and returns EXC_NONE. On an exception it leaves
- * architectural state untouched, records the cause and tval, and
- * returns the cause; trap delivery does not exist yet, so the caller
- * decides what to do.
+ * hart_step() executes one instruction and fills a retirement record.
+ * It returns EXC_NONE if the instruction completed. If it raised an
+ * exception, the trap has been taken (mepc, mcause, mtval and mstatus
+ * written, pc at the mtvec base), the record has trap set and next_pc
+ * at the handler, and the cause is returned and left in h->cause with
+ * the tval in h->tval.
  *
  * Exception codes are the mcause values from the privileged
- * specification so that trap support can use them unchanged.
+ * specification.
  */
 #ifndef TSIM_HART_H
 #define TSIM_HART_H
@@ -43,6 +44,7 @@ struct retire {
 	unsigned mem_size;
 	uint32_t mem_addr;
 	uint32_t mem_val;	/* value loaded (before extension) or stored */
+	bool trap;		/* took an exception instead of completing */
 };
 
 /*
@@ -71,6 +73,15 @@ struct hart {
 
 void hart_reset(struct hart *h, uint32_t pc);
 int hart_step(struct hart *h, struct bus *b, struct retire *r);
+
+/*
+ * Whether a trap just taken should end a simulation. Access faults
+ * always do: the RTL bus cannot report them, and nothing in this
+ * machine expects one. Any other exception does if mtvec is still
+ * zero, as at reset: there is no memory at address 0, so no handler
+ * has been installed.
+ */
+bool hart_trap_fatal(const struct hart *h, int cause);
 
 const char *exc_name(int cause);
 

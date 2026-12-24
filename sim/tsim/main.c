@@ -5,7 +5,7 @@
  *   0-255  value written to the system controller EXIT register
  *          (low 8 bits)
  *   2      usage or load error
- *   3      unhandled exception
+ *   3      fatal trap (see hart_trap_fatal)
  *   124    instruction limit reached
  *
  * Status 2 and 3 overlap the guest's range; the message on stderr
@@ -33,9 +33,12 @@ static void usage(FILE *f)
 		"  --dram=MiB        DRAM size in MiB (default 64)\n");
 }
 
-static void trace(FILE *f, uint64_t n, const struct retire *r)
+static void trace(FILE *f, uint64_t n, const struct retire *r, int cause)
 {
 	fprintf(f, "%10" PRIu64 " %08" PRIx32 " %08" PRIx32, n, r->pc, r->inst);
+	if (r->trap)
+		fprintf(f, " trap: %s, to %08" PRIx32, exc_name(cause),
+			r->next_pc);
 	if (r->rd)
 		fprintf(f, " x%-2u %08" PRIx32, r->rd, r->rd_val);
 	if (r->mem)
@@ -106,15 +109,17 @@ int main(int argc, char **argv)
 			status = EXIT_LIMIT;
 			break;
 		}
-		if (hart_step(&hart, &bus, &r) != EXC_NONE) {
+		const int cause = hart_step(&hart, &bus, &r);
+
+		if (do_trace)
+			trace(stdout, hart.instret - 1, &r, cause);
+		if (hart_trap_fatal(&hart, cause)) {
 			fprintf(stderr, "tsim: %s at pc %08" PRIx32
 				" (tval %08" PRIx32 ")\n",
-				exc_name(hart.cause), hart.pc, hart.tval);
+				exc_name(cause), r.pc, hart.tval);
 			status = EXIT_EXCEPTION;
 			break;
 		}
-		if (do_trace)
-			trace(stdout, hart.instret - 1, &r);
 		if (bus.syscon.exited) {
 			status = (int)(bus.syscon.exit_code & 0xff);
 			break;

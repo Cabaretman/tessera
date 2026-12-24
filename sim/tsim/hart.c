@@ -16,6 +16,8 @@
 
 #define INST_ECALL  0x00000073u
 #define INST_EBREAK 0x00100073u
+#define INST_MRET   0x30200073u
+#define INST_WFI    0x10500073u
 
 static inline uint32_t bits(uint32_t v, unsigned hi, unsigned lo)
 {
@@ -285,17 +287,13 @@ static bool branch_taken(uint32_t f3, uint32_t a, uint32_t b)
 	}
 }
 
-int hart_step(struct hart *h, struct bus *b, struct retire *r)
+/*
+ * Execute one fetched instruction. Either commits it and fills *r, or
+ * raises an exception and changes nothing.
+ */
+static int execute(struct hart *h, struct bus *b, struct retire *r,
+		   uint32_t pc, uint32_t inst, int *counter_written)
 {
-	const uint32_t pc = h->pc;
-	const uint32_t inhibit = h->csr.mcountinhibit;
-	int counter_written = 0;
-	uint32_t inst;
-
-	h->cause = EXC_NONE;
-	if (bus_fetch(b, pc, &inst))
-		return raise(h, EXC_INST_ACCESS, pc);
-
 	const uint32_t opc = bits(inst, 6, 0);
 	const unsigned rd = bits(inst, 11, 7);
 	const uint32_t f3 = bits(inst, 14, 12);
@@ -306,8 +304,6 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	uint32_t next = pc + 4;
 	bool wb = false;
 	uint32_t val = 0;
-
-	memset(r, 0, sizeof(*r));
 
 	switch (opc) {
 	case OPC_LUI:
@@ -435,7 +431,15 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 			return raise(h, EXC_ECALL_M, 0);
 		if (inst == INST_EBREAK)
 			return raise(h, EXC_BREAKPOINT, pc);
-		/* MRET and WFI arrive with traps and interrupts. */
+		if (inst == INST_MRET) {
+			next = h->csr.mepc;
+			h->csr.mie = h->csr.mpie;
+			h->csr.mpie = true;
+			break;
+		}
+		/* Nothing can wake a hart yet, so WFI may as well not wait. */
+		if (inst == INST_WFI)
+			break;
 		if (op == 0)
 			return raise(h, EXC_ILLEGAL, inst);
 
@@ -447,7 +451,7 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 			csr_write(h, addr,
 				  op == 1 ? operand :
 				  op == 2 ? (old | operand) : (old & ~operand),
-				  &counter_written);
+				  counter_written);
 		wb = true;
 		val = old;
 		break;
@@ -466,15 +470,70 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	r->inst = inst;
 	r->next_pc = next;
 	h->pc = next;
+	return EXC_NONE;
+}
+
+/*
+ * Take the exception in h->cause: save the pc, cause and tval, stack
+ * MIE into MPIE and continue at the mtvec base. Synchronous exceptions
+ * ignore the vectored mode.
+ */
+static void trap(struct hart *h, struct retire *r, uint32_t pc, uint32_t inst)
+{
+	h->csr.mepc = pc;
+	h->csr.mcause = (uint32_t)h->cause;
+	h->csr.mtval = h->tval;
+	h->csr.mpie = h->csr.mie;
+	h->csr.mie = false;
+	h->pc = h->csr.mtvec & ~3u;
+
+	r->pc = pc;
+	r->inst = inst;
+	r->next_pc = h->pc;
+	r->trap = true;
+}
+
+int hart_step(struct hart *h, struct bus *b, struct retire *r)
+{
+	const uint32_t pc = h->pc;
+	const uint32_t inhibit = h->csr.mcountinhibit;
+	int counter_written = 0;
+	uint32_t inst = 0;
+
+	memset(r, 0, sizeof(*r));
+	h->cause = EXC_NONE;
+	if (bus_fetch(b, pc, &inst)) {
+		inst = 0;
+		raise(h, EXC_INST_ACCESS, pc);
+	} else {
+		execute(h, b, r, pc, inst, &counter_written);
+	}
+	if (h->cause != EXC_NONE)
+		trap(h, r, pc, inst);
 	h->instret++;
 
 	/*
 	 * Counters advance after the instruction, by mcountinhibit as it was
-	 * before it, and not at all if the instruction wrote them.
+	 * before it, and not at all if the instruction wrote them. A trapping
+	 * instruction does not retire, so minstret stays.
 	 */
 	if (counter_written != 1 && !(inhibit & 1))
 		h->csr.mcycle++;
-	if (counter_written != 2 && !(inhibit & 4))
+	if (h->cause == EXC_NONE && counter_written != 2 && !(inhibit & 4))
 		h->csr.minstret++;
-	return EXC_NONE;
+	return h->cause;
+}
+
+bool hart_trap_fatal(const struct hart *h, int cause)
+{
+	switch (cause) {
+	case EXC_NONE:
+		return false;
+	case EXC_INST_ACCESS:
+	case EXC_LOAD_ACCESS:
+	case EXC_STORE_ACCESS:
+		return true;
+	default:
+		return (h->csr.mtvec & ~3u) == 0;
+	}
 }
