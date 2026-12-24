@@ -8,7 +8,9 @@
 //
 // Each divide also checks the timing: done_o must rise exactly WIDTH + 1
 // cycles after start, or one cycle after for the two special cases, and
-// start_i must be ignored while the unit is busy.
+// start_i must be ignored while the unit is busy. Some divides are
+// killed part way, after which the unit must be idle in the next cycle
+// and the following divide must be unaffected.
 
 #include <cstdint>
 
@@ -67,6 +69,7 @@ public:
     dut_.clk_i = 0;
     dut_.rst_ni = 0;
     dut_.start_i = 0;
+    dut_.kill_i = 0;
     dut_.eval();
     tick();
     dut_.rst_ni = 1;
@@ -110,6 +113,26 @@ public:
     t_.check(!dut_.busy_o, "%s: still busy after done", kName[op]);
   }
 
+  // Start a divide, kill it after `after` further cycles, then check
+  // that the unit is idle. A kill in the start cycle wins over start.
+  void kill(uint32_t op, uint64_t a, uint64_t b, int after) {
+    dut_.op_i = op;
+    dut_.a_i = a;
+    dut_.b_i = b;
+    dut_.start_i = 1;
+    dut_.kill_i = after < 0;
+    tick();
+    for (int i = 0; i < after; ++i)
+      tick();
+    dut_.kill_i = 1;
+    tick();
+    dut_.kill_i = 0;
+    dut_.start_i = 0;
+    t_.check(!dut_.busy_o && !dut_.done_o,
+             "%s killed after %d cycles: busy %d done %d", kName[op], after,
+             dut_.busy_o, dut_.done_o);
+  }
+
 private:
   void tick() {
     dut_.clk_i = 1;
@@ -133,6 +156,11 @@ int main(int argc, char **argv) {
       for (uint64_t x = 0; x <= kMask; ++x)
         for (uint64_t y = 0; y <= kMask; ++y)
           b.check(op, x, y);
+    for (int n = 0; n < 20000; ++n) {
+      b.kill(t.below(4), t.u32() & kMask, t.u32() & kMask,
+             static_cast<int>(t.below(W + 3)) - 1);
+      b.check(t.below(4), t.u32() & kMask, t.u32() & kMask);
+    }
     return t.finish();
   }
 
@@ -149,6 +177,9 @@ int main(int argc, char **argv) {
     // Small divisors give long quotients.
     if (t.below(4) == 0)
       y &= 0xff;
+    if (t.below(8) == 0)
+      b.kill(t.below(4), t.operand(), t.operand(),
+             static_cast<int>(t.below(W + 3)) - 1);
     b.check(t.below(4), t.operand(), y);
   }
   return t.finish();

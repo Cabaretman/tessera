@@ -294,6 +294,7 @@ module ts_core
     .clk_i    (clk_i),
     .rst_ni   (rst_ni),
     .start_i  (ex_div && !div_busy),
+    .kill_i   (1'b0),
     .op_i     (ex_ctrl_q.div_op),
     .a_i      (ex_rs1),
     .b_i      (ex_rs2),

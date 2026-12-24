@@ -13,6 +13,9 @@
 //   signed overflow     (most negative) / -1: quotient the dividend,
 //                       remainder zero
 //
+// kill_i abandons a divide in progress, for a pipeline flush; the unit
+// is free in the next cycle. It wins over start_i.
+//
 // WIDTH is a parameter only so that the unit testbench can check every
 // operand pair at a small width; the core uses 32.
 
@@ -25,6 +28,7 @@ module ts_div
   input  logic             rst_ni,
 
   input  logic             start_i,  // ignored while busy
+  input  logic             kill_i,
   input  div_op_e          op_i,
   input  logic [WIDTH-1:0] a_i,
   input  logic [WIDTH-1:0] b_i,
@@ -81,6 +85,8 @@ module ts_div
       neg_quot_q <= 1'b0;
       neg_rem_q  <= 1'b0;
       want_rem_q <= 1'b0;
+    end else if (kill_i) begin
+      busy_q <= 1'b0;
     end else if (!busy_q) begin
       if (start_i) begin
         busy_q     <= 1'b1;
