@@ -12,6 +12,13 @@
 // stops it: no handler is installed, or tsim saw an access fault,
 // which the core's bus cannot report.
 //
+// Interrupt lines come from the syscon IRQ register on each side. When
+// the core reports an interrupt, tsim takes it in place of its next
+// instruction, after checking that tsim also has it pending and
+// enabled and that it is the one to take. The core may take an
+// interrupt a few instructions later than tsim would, but not more
+// than kIrqLatency.
+//
 // Two checks cover what retirement records cannot show. No fetch may
 // go to a misaligned address. Every store the core sends to the bus
 // must belong to the instruction that retires right after it; a store
@@ -56,6 +63,9 @@ constexpr int kExitMismatch = 4;
 constexpr int kExitLimit = 124;
 
 constexpr uint32_t kResetVector = ROM_BASE;
+
+// Instructions the core may retire while tsim has an interrupt due.
+constexpr int kIrqLatency = 32;
 
 void usage(FILE *f) {
   std::fprintf(f, "usage: cosim [options] program.elf\n"
@@ -291,8 +301,39 @@ private:
     }
 
     struct retire ref;
+    int cause;
     hart_.mip = ref_bus_.syscon.irq;
-    const int cause = hart_step(&hart_, &ref_bus_, &ref);
+    if (dut_.rvfi_intr_o) {
+      // An interrupt due during WFI is taken after it, so that mepc is
+      // the next instruction. tsim follows the core's choice of
+      // instruction, so this one has to be checked here.
+      if (core.inst == 0x10500073u) {
+        std::fprintf(stderr, "cosim: core took an interrupt on a WFI after %"
+                             PRIu64 " instructions\n", retired_);
+        return kExitMismatch;
+      }
+      const int irq = hart_irq(&hart_);
+      if (irq < 0) {
+        std::fprintf(stderr, "cosim: core took an interrupt that tsim does "
+                             "not have due (mip %03" PRIx32 " mie %03" PRIx32
+                             " MIE %d) after %" PRIu64 " instructions\n",
+                     hart_.mip, hart_.csr.mie_reg, hart_.csr.mie, retired_);
+        print_record(stderr, "core", retired_, core);
+        return kExitMismatch;
+      }
+      hart_interrupt(&hart_, &ref_bus_, &ref, irq);
+      // The handler's mcause read shows which one the core took.
+      cause = static_cast<int>(0x80000000u | static_cast<uint32_t>(irq));
+    } else {
+      cause = hart_step(&hart_, &ref_bus_, &ref);
+      if (cause == HART_WFI) {
+        std::fprintf(stderr, "cosim: core completed a WFI with no interrupt "
+                             "due in tsim after %" PRIu64 " instructions\n",
+                     retired_);
+        print_record(stderr, "core", retired_, core);
+        return kExitMismatch;
+      }
+    }
     if (hart_trap_fatal(&hart_, cause)) {
       std::fprintf(stderr, "cosim: tsim: %s at pc %08" PRIx32
                            " (tval %08" PRIx32 ") after %" PRIu64
@@ -319,6 +360,15 @@ private:
     }
     ++retired_;
 
+    hart_.mip = ref_bus_.syscon.irq;
+    if (hart_irq(&hart_) < 0) {
+      irq_wait_ = 0;
+    } else if (++irq_wait_ > kIrqLatency) {
+      std::fprintf(stderr, "cosim: core did not take a due interrupt within "
+                           "%d instructions\n", kIrqLatency);
+      return kExitMismatch;
+    }
+
     if (ref_bus_.syscon.exited) {
       if (!core_bus_.syscon.exited ||
           core_bus_.syscon.exit_code != ref_bus_.syscon.exit_code) {
@@ -336,6 +386,7 @@ private:
   struct bus ref_bus_ = {};
   struct hart hart_ = {};
   uint64_t retired_ = 0;
+  int irq_wait_ = 0;         // retirements with an interrupt due in tsim
   bool store_sent_ = false;  // a store went to the bus at the last edge
   uint32_t store_addr_ = 0;
 };
