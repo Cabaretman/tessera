@@ -241,6 +241,13 @@ private:
       dut_.dmem_rdata_i = v;
     }
 
+    // The lines follow the syscon register, which a store above may
+    // just have changed.
+    const uint32_t irq = core_bus_.syscon.irq;
+    dut_.irq_soft_i = (irq >> 3) & 1;
+    dut_.irq_timer_i = (irq >> 7) & 1;
+    dut_.irq_ext_i = (irq >> 11) & 1;
+
     dut_.clk_i = 0;
     dut_.eval();
     return ok;

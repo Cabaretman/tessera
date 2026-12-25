@@ -48,6 +48,11 @@
 // MIE takes MPIE and MPIE is set. MPP is always M, so neither touches
 // it. mtvec_o and mepc_o give the core the trap and return targets; a
 // write to either by one instruction is seen by the next one in WB.
+//
+// irq_wake_o is set while any interrupt is both pending and enabled in
+// mie, which is what ends a WFI. irq_take_o further needs mstatus.MIE
+// and means an interrupt is due; irq_code_o is the one to take, MEI
+// before MSI before MTI.
 
 module ts_csr
   import ts_pkg::*;
@@ -79,7 +84,12 @@ module ts_csr
   input  logic [31:0] trap_tval_i,
   input  logic        mret_i,
   output logic [31:0] mtvec_o,
-  output logic [31:0] mepc_o
+  output logic [31:0] mepc_o,
+
+  // Interrupts due, from mip, mie and mstatus.MIE.
+  output logic        irq_wake_o,
+  output logic        irq_take_o,
+  output logic [3:0]  irq_code_o
 );
 
   localparam logic [31:0] MISA = 32'h4000_1100;  // MXL=1, I, M
@@ -151,6 +161,14 @@ module ts_csr
   assign rdata_o   = rdata;
   assign mtvec_o   = mtvec_q;
   assign mepc_o    = mepc_q;
+
+  logic [31:0] irq_due;
+
+  assign irq_due    = mip & mie_q;
+  assign irq_wake_o = |irq_due;
+  assign irq_take_o = mstatus_mie_q && irq_wake_o;
+  assign irq_code_o = irq_due[11] ? 4'd11 :
+                      irq_due[3]  ? 4'd3  : 4'd7;
 
   // ---------------------------------------------------------------------
   // Write

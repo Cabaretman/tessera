@@ -45,8 +45,15 @@
 // the data port and does not write rd. When it reaches WB, ts_csr saves
 // the pc, cause and tval, every younger instruction is flushed, a store
 // in MEM included, and fetch restarts at the mtvec base. MRET leaves WB
-// the same way towards mepc. Both cost four bubbles. WFI does nothing,
-// which is allowed while nothing can interrupt the core.
+// the same way towards mepc. Both cost four bubbles.
+//
+// Interrupts are taken in WB as well, in place of the instruction
+// there, which becomes mepc and runs again after the handler returns.
+// A load or store is never interrupted in WB, because it has already
+// been to the data port; the interrupt waits for the next instruction.
+// Nor is WFI: it completes, so that mepc is the instruction after it.
+// WFI with no enabled interrupt pending sends fetch back to itself
+// instead of completing, and so waits without stalling anything.
 //
 // Every instruction that completes or traps appears once on the rvfi_*
 // port in WB, in program order, with what it did to the register file
@@ -75,7 +82,7 @@ module ts_core
   input  logic [31:0] dmem_rdata_i,
 
   // Machine timer value for the time CSR, and interrupt lines as they
-  // appear in mip. Nothing acts on the interrupts yet.
+  // appear in mip. The lines are level sensitive.
   input  logic [63:0] mtime_i,
   input  logic        irq_soft_i,
   input  logic        irq_timer_i,
@@ -93,7 +100,8 @@ module ts_core
   output logic [2:0]  rvfi_mem_size_o,  // bytes
   output logic [31:0] rvfi_mem_addr_o,
   output logic [31:0] rvfi_mem_data_o,  // stored, or loaded before extension
-  output logic        rvfi_trap_o       // trapped; next_pc is the handler
+  output logic        rvfi_trap_o,      // trapped; next_pc is the handler
+  output logic        rvfi_intr_o       // the trap is an interrupt
 );
 
   // Pipeline control, driven further down.
@@ -105,7 +113,8 @@ module ts_core
   logic [31:0] id_target;
   logic        ex_redirect;  // taken branch, JALR or FENCE.I in EX
   logic [31:0] ex_target;
-  logic        wb_flush;     // trap or MRET in WB: kill everything younger
+  logic        wb_flush;     // trap, MRET or WFI wait in WB: kill
+                             // everything younger
   logic [31:0] wb_target;
 
   // ---------------------------------------------------------------------
@@ -532,23 +541,35 @@ module ts_core
 
   logic [31:0] csr_rdata;
   logic        csr_illegal;
-  // mtvec MODE only matters for interrupts, which do not exist yet.
+  // mtvec bit 1 always reads zero.
   /* verilator lint_off UNUSEDSIGNAL */
   logic [31:0] csr_mtvec;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [31:0] csr_mepc;
+  logic        irq_wake;
+  logic        irq_take;
+  logic [3:0]  irq_code;
 
-  // A trap is taken for an instruction marked on the way down, or for
-  // an illegal CSR access found here. tval is rebuilt from what WB
+  // An exception is taken for an instruction marked on the way down, or
+  // for an illegal CSR access found here. tval is rebuilt from what WB
   // already holds: the instruction, its pc, the jump target (next pc)
-  // or the load/store address (result).
+  // or the load/store address (result). An interrupt takes precedence
+  // over both, except on a load or store or WFI.
+  logic        wb_intr;
   logic        wb_trap;
   logic        wb_mret;
+  logic        wb_wait;
   exc_cause_e  wb_cause;
   logic [31:0] wb_tval;
+  logic [31:0] wb_mcause;
+  logic [31:0] wb_vector;
 
-  assign wb_trap  = wb_valid_q && (wb_exc_q || (wb_ctrl_q.csr && csr_illegal));
-  assign wb_mret  = wb_valid_q && wb_ctrl_q.mret;
+  assign wb_intr  = wb_valid_q && irq_take && !wb_ctrl_q.wfi &&
+                    !(wb_ctrl_q.mem_re || wb_ctrl_q.mem_we);
+  assign wb_trap  = wb_intr ||
+                    (wb_valid_q && (wb_exc_q || (wb_ctrl_q.csr && csr_illegal)));
+  assign wb_mret  = wb_valid_q && wb_ctrl_q.mret && !wb_intr;
+  assign wb_wait  = wb_valid_q && wb_ctrl_q.wfi && !irq_wake;
   assign wb_cause = wb_exc_q ? wb_cause_q : EXC_ILLEGAL;
 
   always_comb begin
@@ -562,31 +583,40 @@ module ts_core
     endcase
   end
 
-  assign wb_flush  = wb_trap || wb_mret;
-  assign wb_target = wb_trap ? {csr_mtvec[31:2], 2'b00} : csr_mepc;
+  // Vectored mode sends interrupts to base + 4 * code.
+  assign wb_mcause = wb_intr ? {1'b1, 27'b0, irq_code} : 32'(wb_cause);
+  assign wb_vector = {csr_mtvec[31:2], 2'b00} +
+                     ((wb_intr && csr_mtvec[0]) ? 32'({irq_code, 2'b00}) : '0);
+
+  assign wb_flush  = wb_trap || wb_mret || wb_wait;
+  assign wb_target = wb_trap ? wb_vector :
+                     wb_mret ? csr_mepc : wb_pc_q;
 
   ts_csr u_csr (
     .clk_i       (clk_i),
     .rst_ni      (rst_ni),
-    .valid_i     (wb_valid_q && wb_ctrl_q.csr),
+    .valid_i     (wb_valid_q && wb_ctrl_q.csr && !wb_intr),
     .addr_i      (wb_ctrl_q.csr_addr),
     .op_i        (wb_ctrl_q.csr_op),
     .we_i        (wb_ctrl_q.csr_we),
     .operand_i   (wb_result_q),
     .rdata_o     (csr_rdata),
     .illegal_o   (csr_illegal),
-    .retire_i    (wb_valid_q && !wb_trap),
+    .retire_i    (wb_valid_q && !wb_trap && !wb_wait),
     .mtime_i     (mtime_i),
     .irq_soft_i  (irq_soft_i),
     .irq_timer_i (irq_timer_i),
     .irq_ext_i   (irq_ext_i),
     .trap_i      (wb_trap),
-    .trap_cause_i(32'(wb_cause)),
+    .trap_cause_i(wb_mcause),
     .trap_pc_i   (wb_pc_q[31:2]),
-    .trap_tval_i (wb_tval),
+    .trap_tval_i (wb_intr ? 32'd0 : wb_tval),
     .mret_i      (wb_mret),
     .mtvec_o     (csr_mtvec),
-    .mepc_o      (csr_mepc)
+    .mepc_o      (csr_mepc),
+    .irq_wake_o  (irq_wake),
+    .irq_take_o  (irq_take),
+    .irq_code_o  (irq_code)
   );
 
   // A trapping instruction writes nothing, rd included.
@@ -614,7 +644,8 @@ module ts_core
     endcase
   end
 
-  assign rvfi_valid_o     = wb_valid_q;
+  // A waiting WFI goes round again and is reported when it completes.
+  assign rvfi_valid_o     = wb_valid_q && !wb_wait;
   assign rvfi_pc_o        = wb_pc_q;
   assign rvfi_insn_o      = wb_inst_q;
   assign rvfi_next_pc_o   = wb_flush ? wb_target : wb_next_pc_q;
@@ -625,5 +656,6 @@ module ts_core
   assign rvfi_mem_addr_o  = wb_result_q;
   assign rvfi_mem_data_o  = wb_ctrl_q.mem_we ? wb_store_q : wb_load_unext;
   assign rvfi_trap_o      = wb_trap;
+  assign rvfi_intr_o      = wb_intr;
 
 endmodule

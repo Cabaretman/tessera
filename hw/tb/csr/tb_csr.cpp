@@ -193,6 +193,18 @@ int main(int argc, char **argv) {
             "mtvec_o 0x%08x mepc_o 0x%08x, expected 0x%08x 0x%08x",
             dut.mtvec_o, dut.mepc_o, m.mtvec, m.mepc);
 
+    // Interrupt outputs, from the model's mie, MIE and the lines.
+    const uint32_t due = ((irq_s << 3) | (irq_t << 7) | (irq_e << 11)) &
+                         m.mie_reg;
+    const bool take = m.mie && due != 0;
+    t.check(dut.irq_wake_o == (due != 0) && dut.irq_take_o == take,
+            "irq: due 0x%03x MIE %d: wake %d take %d", due, m.mie,
+            dut.irq_wake_o, dut.irq_take_o);
+    if (take)
+      t.check(dut.irq_code_o == ((due & 0x800) ? 11u
+                                 : (due & 0x8) ? 3u : 7u),
+              "irq: due 0x%03x: code %u", due, dut.irq_code_o);
+
     const uint32_t mip = (irq_s << 3) | (irq_t << 7) | (irq_e << 11);
     uint32_t exp = 0;
     const bool exists = m.read(a, mtime, mip, exp);

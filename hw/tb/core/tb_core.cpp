@@ -16,7 +16,12 @@
 //    branches in every taken/not-taken combination;
 //  - random programs with no scheduling constraints, run on the core
 //    and on tsim's hart. Final registers and the data region must
-//    match.
+//    match;
+//  - WFI with the timer line raised by the harness some cycles later,
+//    with and without mstatus.MIE: the WFI must wait until then,
+//    retire once, and an interrupt must follow it with mepc past it.
+//    No program can produce this: a line a program raises is up by the
+//    time any later instruction reaches WB.
 //
 // Every directed and hazard program is also run on tsim and compared
 // in full, so a test cannot pass on a wrong expectation that happens
@@ -121,6 +126,8 @@ private:
 struct Result {
   bool exited = false;
   uint64_t cycles = 0;
+  int watch_retired = 0;      // retirements at the watched pc
+  uint64_t watch_cycle = 0;   // cycle of the first of them
   uint32_t init_regs[32] = {}; // register file after reset
   uint32_t regs[32] = {};
   std::vector<uint8_t> data;
@@ -130,8 +137,11 @@ class Harness {
 public:
   explicit Harness(VerilatedContext *ctx) : dut_(ctx) {}
 
+  // irq_at: cycle from which the timer interrupt line is held high, 0
+  // for never. watch_pc: a pc whose retirements are counted.
   Result run(const std::vector<uint32_t> &code,
-             const std::vector<uint8_t> &data, uint64_t max_cycles) {
+             const std::vector<uint8_t> &data, uint64_t max_cycles,
+             uint64_t irq_at = 0, uint32_t watch_pc = 0) {
     code_ = code;
     data_ = data;
     Result r;
@@ -159,8 +169,12 @@ public:
 
     uint64_t drain = 0;
     while (r.cycles < max_cycles) {
+      dut_.irq_timer_i = irq_at && r.cycles >= irq_at;
       bool exit_store = tick();
       ++r.cycles;
+      if (dut_.rvfi_valid_o && watch_pc && dut_.rvfi_pc_o == watch_pc &&
+          !dut_.rvfi_trap_o && r.watch_retired++ == 0)
+        r.watch_cycle = r.cycles;
       if (exit_store)
         r.exited = true;
       // Let the instruction ahead of the EXIT store finish writeback.
@@ -720,6 +734,58 @@ void random_vs_tsim(tb::Test &t, Harness &h, int programs, int length) {
 
 } // namespace
 
+// WFI woken by the harness. With MIE set, the timer interrupt is taken
+// after the WFI; the handler records mepc and mcause and disables the
+// timer so that it is not taken again.
+void directed_wfi(tb::Test &t, Harness &h, bool take) {
+  const char *what = take ? "wfi, MIE set" : "wfi, MIE clear";
+  constexpr uint64_t kIrqAt = 300;
+  constexpr uint32_t kWfi = 0x10500073, kMret = 0x30200073;
+  auto csrw = [](uint32_t csr, uint32_t rs1) {
+    return enc_i(OPC_SYSTEM, 0, 1, rs1, csr);
+  };
+  auto csrr = [](uint32_t rd, uint32_t csr) {
+    return enc_i(OPC_SYSTEM, rd, 2, 0, csr);
+  };
+
+  Program p;
+  p.li(1, 0);                        // patched: handler address
+  p.emit(csrw(0x305, 1));            // mtvec
+  p.emit(addi(2, 0, 0x80));
+  p.emit(csrw(0x304, 2));            // mie = MTIE
+  p.emit(take ? enc_i(OPC_SYSTEM, 0, 6, 8, 0x300) : kNop);  // csrsi MIE
+  p.emit(addi(5, 0, 0));
+  p.emit(addi(6, 0, 0));
+  p.emit(addi(7, 0, 0));
+  const uint32_t wfi = p.here();
+  p.emit(kWfi);
+  p.emit(addi(5, 5, 1));
+  p.nops(2);
+  p.finish();
+  const uint32_t handler = p.here();
+  p.emit(csrr(6, 0x341));            // mepc
+  p.emit(csrr(7, 0x342));            // mcause
+  p.emit(csrw(0x304, 0));            // mie = 0
+  p.emit(kMret);
+  const uint32_t lo = sext(kCodeBase + handler, 12);
+  p.patch(0, lui(1, kCodeBase + handler - lo));
+  p.patch(4, addi(1, 1, static_cast<int32_t>(lo)));
+
+  std::vector<uint8_t> data(kDataSize, 0);
+  Result r = h.run(p.words(), data, 2000, kIrqAt, kCodeBase + wfi);
+  if (!t.check(r.exited, "%s: no EXIT", what))
+    return;
+  t.check(r.watch_retired == 1, "%s: WFI retired %d times", what,
+          r.watch_retired);
+  t.check(r.watch_cycle > kIrqAt, "%s: WFI retired at cycle %llu, line "
+          "raised at %llu", what,
+          static_cast<unsigned long long>(r.watch_cycle),
+          static_cast<unsigned long long>(kIrqAt));
+  t.check_eq(r.regs[5], 1, "wfi: x5");
+  t.check_eq(r.regs[6], take ? kCodeBase + wfi + 4 : 0, "wfi: mepc");
+  t.check_eq(r.regs[7], take ? 0x80000007u : 0, "wfi: mcause");
+}
+
 int main(int argc, char **argv) {
   tb::Test t("core", argc, argv);
   VerilatedContext ctx;
@@ -731,6 +797,8 @@ int main(int argc, char **argv) {
   directed_loop(t, h);
   hazards(t, h);
   back_to_back_branches(t, h);
+  directed_wfi(t, h, true);
+  directed_wfi(t, h, false);
   random_vs_tsim(t, h, 300, 300);
 
   return t.finish();
