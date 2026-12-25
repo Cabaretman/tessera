@@ -5,7 +5,8 @@
  *   0-255  value written to the system controller EXIT register
  *          (low 8 bits)
  *   2      usage or load error
- *   3      fatal trap (see hart_trap_fatal)
+ *   3      fatal trap (see hart_trap_fatal), an interrupt with no
+ *          handler, or a WFI that nothing can wake
  *   124    instruction limit reached
  *
  * Status 2 and 3 overlap the guest's range; the message on stderr
@@ -37,7 +38,8 @@ static void trace(FILE *f, uint64_t n, const struct retire *r, int cause)
 {
 	fprintf(f, "%10" PRIu64 " %08" PRIx32 " %08" PRIx32, n, r->pc, r->inst);
 	if (r->trap)
-		fprintf(f, " trap: %s, to %08" PRIx32, exc_name(cause),
+		fprintf(f, " trap: %s, to %08" PRIx32,
+			cause == EXC_NONE ? "interrupt" : exc_name(cause),
 			r->next_pc);
 	if (r->rd)
 		fprintf(f, " x%-2u %08" PRIx32, r->rd, r->rd_val);
@@ -109,8 +111,36 @@ int main(int argc, char **argv)
 			status = EXIT_LIMIT;
 			break;
 		}
+		/*
+		 * Interrupts are taken between instructions, as soon as one is
+		 * pending and enabled. The only source is the syscon IRQ
+		 * register, so a WFI with nothing to wake it would wait
+		 * forever.
+		 */
+		hart.mip = bus.syscon.irq;
+		const int irq = hart_irq(&hart);
+		if (irq >= 0) {
+			hart_interrupt(&hart, &bus, &r, irq);
+			if (do_trace)
+				trace(stdout, hart.instret - 1, &r,
+				      EXC_NONE);
+			if ((hart.csr.mtvec & ~3u) == 0) {
+				fprintf(stderr, "tsim: interrupt %d at pc %08"
+					PRIx32 " with no handler\n", irq, r.pc);
+				status = EXIT_EXCEPTION;
+				break;
+			}
+			continue;
+		}
+
 		const int cause = hart_step(&hart, &bus, &r);
 
+		if (cause == HART_WFI) {
+			fprintf(stderr, "tsim: wfi at pc %08" PRIx32
+				" with nothing to wake it\n", hart.pc);
+			status = EXIT_EXCEPTION;
+			break;
+		}
 		if (do_trace)
 			trace(stdout, hart.instret - 1, &r, cause);
 		if (hart_trap_fatal(&hart, cause)) {

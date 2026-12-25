@@ -21,10 +21,15 @@
 
 /* System controller registers, offsets from SYSCON_BASE. */
 #define SYSCON_EXIT  0x0 /* W: end simulation, value is the exit status */
+#define SYSCON_IRQ   0x8 /* RW: interrupt lines, laid out as in mip */
+
+/* The lines SYSCON_IRQ drives: MSIP, MTIP, MEIP. */
+#define SYSCON_IRQ_MASK 0x00000888u
 
 struct syscon {
 	bool exited;
 	uint32_t exit_code;
+	uint32_t irq;
 };
 
 struct bus {

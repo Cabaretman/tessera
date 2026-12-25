@@ -57,10 +57,12 @@ static void wr_le(uint8_t *p, unsigned size, uint32_t v)
 
 static int syscon_load(struct syscon *s, uint32_t off, uint32_t *val)
 {
-	(void)s;
 	switch (off) {
 	case SYSCON_EXIT:
 		*val = 0;
+		return 0;
+	case SYSCON_IRQ:
+		*val = s->irq;
 		return 0;
 	default:
 		return -1;
@@ -73,6 +75,9 @@ static int syscon_store(struct syscon *s, uint32_t off, uint32_t val)
 	case SYSCON_EXIT:
 		s->exited = true;
 		s->exit_code = val;
+		return 0;
+	case SYSCON_IRQ:
+		s->irq = val & SYSCON_IRQ_MASK;
 		return 0;
 	default:
 		return -1;

@@ -73,11 +73,19 @@ TRAP_AT(7)
 	sub	a2, a1, a0
 	TEST_EXPECT(a2, 2)
 
-	/* WFI does nothing, and does not trap. */
+	/* WFI completes, without a trap, once an interrupt enabled in mie
+	   is pending, even with mstatus.MIE clear. */
 	TEST_TRAP_BEGIN(9)
+	csrci	mstatus, 8
+	li	a0, 8
+	csrw	mie, a0
+	li	a1, SYSCON_IRQ
+	sw	a0, 0(a1)
 	li	a2, 1
 	wfi
 	addi	a2, a2, 1
+	sw	zero, 0(a1)
+	csrw	mie, zero
 	TEST_NO_TRAP
 	TEST_EXPECT(a2, 2)
 

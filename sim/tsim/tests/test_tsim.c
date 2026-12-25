@@ -394,8 +394,8 @@ static void test_system(void)
 	CHECK(exec1(0x0000100f, 0, 0) == EXC_NONE, "fence.i");
 	CHECK(exec1(0x0ff0000f, 0, 0) == EXC_NONE, "fence");
 	CHECK(exec1(0x30200073, 0, 0) == EXC_NONE && hart.pc == 0, "mret");
-	CHECK(exec1(0x10500073, 0, 0) == EXC_NONE && hart.pc == DRAM_BASE + 4,
-	      "wfi completes at once");
+	CHECK(exec1(0x10500073, 0, 0) == HART_WFI && hart.pc == DRAM_BASE &&
+	      hart.instret == 0, "wfi waits with nothing pending");
 	CHECK(exec1(0x30200073 | 1u << 7, 0, 0) == EXC_ILLEGAL,
 	      "mret with rd != 0");
 	CHECK(exec1(0x00000000, 0, 0) == EXC_ILLEGAL, "all-zero word");
@@ -648,6 +648,67 @@ static void test_trap(void)
 	      hart.pc == DRAM_BASE + 0x100, "fetch fault traps");
 }
 
+static void test_irq(void)
+{
+	uint32_t v;
+
+	/* The syscon line register keeps only the three mip bits. */
+	CHECK(bus_store(&bus, SYSCON_BASE + SYSCON_IRQ, 4, 0xffffffff) == 0 &&
+	      bus_load(&bus, SYSCON_BASE + SYSCON_IRQ, 4, &v) == 0 &&
+	      v == 0x888, "syscon irq mask");
+	bus.syscon.irq = 0;
+
+	/* Priority MEI > MSI > MTI; mie and mstatus.MIE gate. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.mip = 0x888;
+	CHECK(hart_irq(&hart) == -1, "MIE clear: none");
+	hart.csr.mie = true;
+	CHECK(hart_irq(&hart) == -1, "mie clear: none");
+	hart.csr.mie_reg = 0x888;
+	CHECK(hart_irq(&hart) == IRQ_MEI, "MEI first");
+	hart.mip = 0x088;
+	CHECK(hart_irq(&hart) == IRQ_MSI, "then MSI");
+	hart.mip = 0x080;
+	CHECK(hart_irq(&hart) == IRQ_MTI, "then MTI");
+	hart.csr.mie_reg = 0x008;
+	CHECK(hart_irq(&hart) == -1, "pending but not enabled");
+
+	/* Entry: mepc is the interrupted instruction, which has not run. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x100;
+	hart.csr.mie = true;
+	hart.x[5] = 1;
+	wr32(DRAM_BASE, ADDI(5, 5, 1));
+	hart_interrupt(&hart, &bus, &ret, IRQ_MTI);
+	CHECK(hart.pc == DRAM_BASE + 0x100 && hart.csr.mepc == DRAM_BASE &&
+	      hart.csr.mcause == 0x80000007 && hart.csr.mtval == 0 &&
+	      hart.x[5] == 1, "interrupt entry");
+	CHECK(!hart.csr.mie && hart.csr.mpie, "interrupt stacks MIE");
+	CHECK(ret.trap && ret.pc == DRAM_BASE && ret.inst == ADDI(5, 5, 1) &&
+	      ret.next_pc == DRAM_BASE + 0x100 && ret.rd == 0,
+	      "interrupt record");
+	CHECK(hart.csr.minstret == 0, "an interrupt does not retire");
+
+	/* Vectored: base + 4 * code for interrupts only. */
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x101;
+	hart_interrupt(&hart, &bus, &ret, IRQ_MEI);
+	CHECK_EQ(hart.pc, DRAM_BASE + 0x100 + 44, "vectored MEI");
+	hart_reset(&hart, DRAM_BASE);
+	hart.csr.mtvec = DRAM_BASE + 0x101;
+	hart_interrupt(&hart, &bus, &ret, IRQ_MSI);
+	CHECK_EQ(hart.pc, DRAM_BASE + 0x100 + 12, "vectored MSI");
+
+	/* WFI completes once an enabled interrupt is pending, MIE or not. */
+	hart_reset(&hart, DRAM_BASE);
+	wr32(DRAM_BASE, 0x10500073);
+	hart.mip = 0x080;
+	CHECK(hart_step(&hart, &bus, &ret) == HART_WFI, "wfi: mie clear");
+	hart.csr.mie_reg = 0x080;
+	CHECK(hart_step(&hart, &bus, &ret) == EXC_NONE &&
+	      hart.pc == DRAM_BASE + 4 && !ret.trap, "wfi: woken");
+}
+
 /* Sum 1..100 in a loop and report the result through syscon. */
 static void test_program(void)
 {
@@ -792,6 +853,7 @@ int main(void)
 	test_system();
 	test_csr();
 	test_trap();
+	test_irq();
 	test_program();
 	test_elf();
 

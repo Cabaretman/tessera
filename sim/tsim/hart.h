@@ -8,8 +8,16 @@
  * at the handler, and the cause is returned and left in h->cause with
  * the tval in h->tval.
  *
+ * WFI is the one exception to this: with no enabled interrupt pending
+ * (mip & mie zero) it cannot complete, and hart_step returns HART_WFI
+ * with the hart unchanged and no record.
+ *
+ * Interrupts are not taken by hart_step. The caller sets mip from the
+ * interrupt lines, asks hart_irq() whether one is due, and takes it
+ * with hart_interrupt(), which fills a record like a trap.
+ *
  * Exception codes are the mcause values from the privileged
- * specification.
+ * specification; interrupt codes are those values without bit 31.
  */
 #ifndef TSIM_HART_H
 #define TSIM_HART_H
@@ -30,6 +38,14 @@ enum exc {
 	EXC_STORE_MISALIGNED = 6,
 	EXC_STORE_ACCESS = 7,
 	EXC_ECALL_M = 11,
+};
+
+#define HART_WFI (-2)
+
+enum irq {
+	IRQ_MSI = 3,
+	IRQ_MTI = 7,
+	IRQ_MEI = 11,
 };
 
 /* One retired instruction, in the shape of the RTL retirement port. */
@@ -82,6 +98,21 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r);
  * has been installed.
  */
 bool hart_trap_fatal(const struct hart *h, int cause);
+
+/*
+ * The interrupt to take before the next instruction: the highest
+ * priority one (MEI, then MSI, then MTI) that is pending and enabled in
+ * mie, with mstatus.MIE set. -1 if none.
+ */
+int hart_irq(const struct hart *h);
+
+/*
+ * Take interrupt `irq` in place of the instruction at pc. The record
+ * has that instruction (0 if it cannot be fetched), trap set and the
+ * handler as next_pc; with vectored mtvec, the handler is at
+ * base + 4 * irq.
+ */
+void hart_interrupt(struct hart *h, struct bus *b, struct retire *r, int irq);
 
 const char *exc_name(int cause);
 

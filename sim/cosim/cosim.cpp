@@ -284,6 +284,7 @@ private:
     }
 
     struct retire ref;
+    hart_.mip = ref_bus_.syscon.irq;
     const int cause = hart_step(&hart_, &ref_bus_, &ref);
     if (hart_trap_fatal(&hart_, cause)) {
       std::fprintf(stderr, "cosim: tsim: %s at pc %08" PRIx32

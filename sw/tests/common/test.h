@@ -151,6 +151,12 @@ test_ ## n:					\
  * a register afterwards, for instance that rd was not written.
  */
 
+/* Interrupt lines, driven by the system controller; bits as in mip. */
+#define SYSCON_IRQ		0x10004008
+#define IRQ_MSI			(1 << 3)
+#define IRQ_MTI			(1 << 7)
+#define IRQ_MEI			(1 << 11)
+
 #define CAUSE_INST_MISALIGNED	0
 #define CAUSE_ILLEGAL		2
 #define CAUSE_BREAKPOINT	3

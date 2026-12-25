@@ -437,9 +437,13 @@ static int execute(struct hart *h, struct bus *b, struct retire *r,
 			h->csr.mpie = true;
 			break;
 		}
-		/* Nothing can wake a hart yet, so WFI may as well not wait. */
-		if (inst == INST_WFI)
+		/* WFI completes once an enabled interrupt is pending, whether
+		 * or not mstatus.MIE lets it be taken. */
+		if (inst == INST_WFI) {
+			if (!(h->mip & h->csr.mie_reg))
+				return HART_WFI;
 			break;
+		}
 		if (op == 0)
 			return raise(h, EXC_ILLEGAL, inst);
 
@@ -474,18 +478,23 @@ static int execute(struct hart *h, struct bus *b, struct retire *r,
 }
 
 /*
- * Take the exception in h->cause: save the pc, cause and tval, stack
- * MIE into MPIE and continue at the mtvec base. Synchronous exceptions
- * ignore the vectored mode.
+ * Take a trap with the given mcause: save the pc, cause and tval,
+ * stack MIE into MPIE and continue at the mtvec base, or for an
+ * interrupt with vectored mtvec at base + 4 * code.
  */
-static void trap(struct hart *h, struct retire *r, uint32_t pc, uint32_t inst)
+static void trap(struct hart *h, struct retire *r, uint32_t pc, uint32_t inst,
+		 uint32_t cause, uint32_t tval)
 {
+	uint32_t target = h->csr.mtvec & ~3u;
+
+	if ((h->csr.mtvec & 1) && (cause & 0x80000000u))
+		target += 4 * (cause & 0x7fffffffu);
 	h->csr.mepc = pc;
-	h->csr.mcause = (uint32_t)h->cause;
-	h->csr.mtval = h->tval;
+	h->csr.mcause = cause;
+	h->csr.mtval = tval;
 	h->csr.mpie = h->csr.mie;
 	h->csr.mie = false;
-	h->pc = h->csr.mtvec & ~3u;
+	h->pc = target;
 
 	r->pc = pc;
 	r->inst = inst;
@@ -505,11 +514,11 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	if (bus_fetch(b, pc, &inst)) {
 		inst = 0;
 		raise(h, EXC_INST_ACCESS, pc);
-	} else {
-		execute(h, b, r, pc, inst, &counter_written);
+	} else if (execute(h, b, r, pc, inst, &counter_written) == HART_WFI) {
+		return HART_WFI;
 	}
 	if (h->cause != EXC_NONE)
-		trap(h, r, pc, inst);
+		trap(h, r, pc, inst, (uint32_t)h->cause, h->tval);
 	h->instret++;
 
 	/*
@@ -522,6 +531,33 @@ int hart_step(struct hart *h, struct bus *b, struct retire *r)
 	if (h->cause == EXC_NONE && counter_written != 2 && !(inhibit & 4))
 		h->csr.minstret++;
 	return h->cause;
+}
+
+int hart_irq(const struct hart *h)
+{
+	static const int order[] = { IRQ_MEI, IRQ_MSI, IRQ_MTI };
+	const uint32_t due = h->mip & h->csr.mie_reg;
+
+	if (!h->csr.mie)
+		return -1;
+	for (unsigned i = 0; i < 3; i++)
+		if (due & (1u << order[i]))
+			return order[i];
+	return -1;
+}
+
+void hart_interrupt(struct hart *h, struct bus *b, struct retire *r, int irq)
+{
+	const uint32_t pc = h->pc;
+	uint32_t inst;
+
+	memset(r, 0, sizeof(*r));
+	if (bus_fetch(b, pc, &inst))
+		inst = 0;
+	trap(h, r, pc, inst, 0x80000000u | (uint32_t)irq, 0);
+	h->instret++;
+	if (!(h->csr.mcountinhibit & 1))
+		h->csr.mcycle++;
 }
 
 bool hart_trap_fatal(const struct hart *h, int cause)
