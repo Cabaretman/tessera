@@ -11,7 +11,7 @@ ISA_CFLAGS := -march=rv32im_zicsr_zifencei -mabi=ilp32 -mno-relax \
               -T $(ISA_DIR)/common/link.ld -I $(ISA_DIR)/common
 ISA_MAX_INSNS ?= 100000
 
-ISA_SUITES := rv32i rv32m zicsr trap
+ISA_SUITES := rv32i rv32m zicsr trap irq
 ISA_SRCS := $(sort $(foreach s,$(ISA_SUITES),$(wildcard $(ISA_DIR)/$(s)/*.S)))
 ISA_ELFS := $(patsubst $(ISA_DIR)/%.S,$(ISA_OUT)/%.elf,$(ISA_SRCS))
 ISA_DEPS := $(ISA_DIR)/common/crt0.S $(ISA_DIR)/common/test.h \
