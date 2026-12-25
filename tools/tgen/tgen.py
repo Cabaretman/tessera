@@ -13,8 +13,8 @@ Every program gets its own profile, drawn from the seed:
   recent    probability that a source register is one of the last
             few destinations, which sets how often each forwarding
             distance is exercised
-  weights   relative frequency of ALU, memory, branch, jump, loop, CSR
-            and trap blocks
+  weights   relative frequency of ALU, memory, branch, jump, loop, CSR,
+            trap and interrupt blocks
 
 Register-register ALU instructions include the M extension, multiplies
 and divides, unless --no-m is given. Divisors are whatever the
@@ -28,7 +28,14 @@ misaligned target. They also return through MRET from a random mepc.
 The handler reads mcause, mtval, mstatus and mepc into x30, so cosim
 compares all four, and resumes after the trapping instruction.
 
-Reserved registers: x28 loop counter, x30 address scratch, x31 base of
+Interrupt blocks raise or lower random interrupt lines through the
+system controller. Random CSR writes to mstatus and mie decide when, if
+ever, one is taken, so interrupts land on whatever instruction is in
+flight. For an interrupt the handler lowers every line and returns to
+the interrupted instruction.
+
+Reserved registers: x28 loop counter (also a scratch register outside
+loops), x30 address scratch, x31 base of
 the sandbox, a 2 KiB data region that every load and store stays in.
 The one exception is self-modifying code: a store into the text
 segment, followed by FENCE.I, replaces a NOP with a random ADDI.
@@ -70,6 +77,9 @@ CSR_RW = ["mscratch", "mepc", "mcause", "mtval", "mie", "mstatus",
 CSR_RO = ["misa", "mhartid", "mip", "mtvec", "instret", "cycle", "mcycle",
           "time"]
 
+SYSCON_IRQ = 0x10004008
+IRQ_LINES = [0x008, 0x080, 0x800]
+
 # Addresses in the CSR space with nothing behind them.
 CSR_ABSENT = [0x7c0, 0x302, 0x303, 0x306, 0x34a, 0x100, 0x180, 0xf10,
               0xf16, 0xb01, 0xc20, 0xfff]
@@ -100,6 +110,7 @@ class Gen:
             "loop": rng.randint(0, 2),
             "csr": rng.randint(0, 2),
             "trap": rng.randint(0, 2),
+            "irq": rng.randint(0, 2),
             "misc": 1,
         }
         self.recent = []
@@ -343,6 +354,29 @@ class Gen:
             self.emit(f"li	x{self.dest()}, 0x{self.value():08x}")
             self.out.append(f"{target}:")
 
+    def irq(self):
+        """Raise some interrupt lines, or lower them all, and perhaps
+        enable interrupts."""
+        rng = self.rng
+        lines = 0
+        if rng.randrange(4):
+            for bit in IRQ_LINES:
+                if rng.randrange(2):
+                    lines |= bit
+        self.emit(f"li\tx{REG_LOOP}, 0x{lines:03x}")
+        self.emit(f"li\tx{REG_TMP}, 0x{SYSCON_IRQ:08x}")
+        self.emit(f"sw\tx{REG_LOOP}, 0(x{REG_TMP})")
+        # Often enable some of them too, or random CSR writes would
+        # rarely line everything up.
+        if rng.randrange(2):
+            enable = 0
+            for bit in IRQ_LINES:
+                if rng.randrange(4):
+                    enable |= bit
+            self.emit(f"li\tx{REG_LOOP}, 0x{enable:03x}")
+            self.emit(f"csrw\tmie, x{REG_LOOP}")
+            self.emit("csrsi\tmstatus, 8")
+
     def misc(self):
         k = self.rng.randrange(5)
         if k == 0:
@@ -382,10 +416,18 @@ class Gen:
         self.out.append("")
         self.emit(".balign\t4")
         self.out.append("tgen_trap:")
-        for name in ("mcause", "mtval", "mstatus", "mepc"):
+        self.emit(f"csrr\tx{REG_TMP}, mcause")
+        self.emit(f"bltz\tx{REG_TMP}, tgen_irq")
+        for name in ("mtval", "mstatus", "mepc"):
             self.emit(f"csrr\tx{REG_TMP}, {name}")
         self.emit(f"addi\tx{REG_TMP}, x{REG_TMP}, 4")
         self.emit(f"csrw\tmepc, x{REG_TMP}")
+        self.emit("mret")
+        self.out.append("tgen_irq:")
+        for name in ("mtval", "mstatus", "mepc"):
+            self.emit(f"csrr\tx{REG_TMP}, {name}")
+        self.emit(f"li\tx{REG_TMP}, 0x{SYSCON_IRQ:08x}")
+        self.emit(f"sw\tzero, 0(x{REG_TMP})")
         self.emit("mret")
         self.out.append("")
         self.out.append("\t.data")
