@@ -63,7 +63,9 @@ Implementation choices where the specification permits latitude:
   hardware misaligned support.
 - FENCE is a full pipeline drain plus store-buffer drain; FENCE.I
   additionally invalidates the instruction cache.
-- WFI stalls in the WB stage until an enabled interrupt is pending.
+- WFI waits in WB until an interrupt enabled in `mie` is pending, by
+  sending fetch back to itself; an interrupt due at that point is taken
+  on the next instruction.
 - `mtval` is written with the faulting address or instruction bits for
   all exceptions that define a value.
 - The decoder is strict: every reserved encoding raises illegal
@@ -95,7 +97,8 @@ Five stages, single issue, in order:
   iterative radix-2 unit that stalls EX for 33 cycles.
 - Exceptions are recorded in the pipeline registers and taken at WB, so
   all traps are precise. Interrupts are sampled at WB on the oldest
-  valid instruction.
+  valid instruction, unless it is a load or store, which has already
+  been to the bus, or WFI.
 
 ### 3.3 Control word
 

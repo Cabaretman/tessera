@@ -1,7 +1,7 @@
 # Status
 
-Last completed increment: D011
-Next increment: D012 (interrupts)
+Last completed increment: D012
+Next increment: D013 (atomics)
 
 ## Current state
 
@@ -23,21 +23,32 @@ accesses, ECALL, EBREAK, misaligned loads and stores, and jumps or taken
 branches to a misaligned target. MRET returns from WB as well. A trap or
 MRET flushes everything younger, a store in MEM and a divide in progress
 included, and costs four bubbles. Synchronous exceptions always go to
-the mtvec base. WFI does nothing yet. There are no interrupts and no
-access faults: the bus cannot report an error.
+the mtvec base. There are no access faults: the bus cannot report an
+error.
+
+Machine software, timer and external interrupts are taken in WB in
+place of the instruction there, with priority MEI, MSI, MTI, and go to
+base + 4 * code when mtvec is vectored. Loads and stores are not
+interrupted in WB, since they have already been to the bus, and
+neither is WFI, so mepc is the instruction after it. A WFI with no
+interrupt enabled in mie pending sends fetch back to itself until one
+is. In simulation the three lines come from the syscon IRQ register.
 
 Each completed or trapping instruction is reported once on the rvfi_*
 retirement port in WB.
 
 tsim runs RV32IM ELF executables built by GCC and takes traps the same
-way. Access faults, and any trap while mtvec is still zero, end a run
+way, and interrupts as soon as one is due. Access faults, any trap
+while mtvec is still zero, and a WFI that nothing can wake end a run
 instead (exit status 3). cosim (sim/cosim) runs an ELF on the core and
-on tsim together and compares each retirement, traps included, and
-checks that every store the core sends to the bus belongs to the next
-instruction to retire.
+on tsim together and compares each retirement, traps included. tsim
+takes an interrupt where the core does, once cosim has checked that it
+is due on tsim's side too, and the core may not leave one due for more
+than 32 instructions. cosim also checks that every store the core
+sends to the bus belongs to the next instruction to retire.
 
-tgen (tools/tgen) writes constrained-random programs, with traps and
-MRET among the blocks. `make test` runs a batch of 200 under cosim,
+tgen (tools/tgen) writes constrained-random programs, with traps, MRET
+and interrupt lines among the blocks. `make test` runs a batch of 200 under cosim,
 seeded from TB_SEED, so CI covers a fixed batch and a new one on every
 push.
 
@@ -63,11 +74,42 @@ flat ROM + DRAM, system controller EXIT register, ELF32 loader,
 
 ISA tests (sw/tests): crt0 with a shared trap handler, a linker script
 for DRAM at 0x8000_0000 and a macro header. Suites rv32i (one program
-per instruction), rv32m, zicsr and trap, 61 programs in all. A failing
+per instruction), rv32m, zicsr, trap and irq, 65 programs in all. A failing
 case reports its number through EXIT. `make test-isa` runs them on
 tsim, `make test-cosim` on the core in lockstep.
 
 ## Log
+
+### 2026-12-25 D012
+
+- ts_core: interrupts taken in WB in place of the instruction there,
+  except a load, a store or WFI. The interrupted instruction does not
+  touch the CSRs and becomes mepc; vectored mtvec adds 4 * code. WFI
+  with nothing enabled pending flushes and refetches itself, and is
+  reported once, when it completes. New retirement output rvfi_intr_o.
+- ts_csr: irq_wake_o (pending and enabled in mie), irq_take_o (also
+  MIE) and irq_code_o (MEI, MSI, MTI), checked by its testbench.
+- tsim: syscon IRQ register drives the three lines. hart_irq() picks
+  the interrupt that is due, hart_interrupt() takes it; WFI returns
+  HART_WFI until something enabled is pending. tsim stops on a WFI that
+  nothing can wake.
+- cosim drives the core's lines from its own syscon, has tsim take an
+  interrupt where the core does after checking it is due there, rejects
+  an interrupt taken on WFI, and allows the core 32 instructions to
+  take one that is due.
+- sw/tests/irq: lines and mip, each line, the mie and MIE gates,
+  priority, the handler's mstatus, interrupts inside loops and around
+  memory, multiply and divide; WFI wake-up with MIE clear and set;
+  vectored mtvec. Core testbench: WFI woken by the harness 300 cycles
+  later must wait, retire once and be followed by the interrupt. tgen
+  raises, lowers and enables lines; a batch of 200 takes about 1250
+  interrupts.
+- Checked: interrupting loads and stores, WFI or CSR writes, ignoring
+  MIE, wrong priority, wrong vector, counting an interrupted
+  instruction, writing tval, and WFI not waiting or being reported
+  while it waits each fail directed tests, random programs or the core
+  testbench. Not gating MRET with an interrupt is equivalent, since the
+  trap wins in ts_csr anyway.
 
 ### 2026-12-24 D011
 
